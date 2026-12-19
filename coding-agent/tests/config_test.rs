@@ -1,5 +1,26 @@
-use coding_agent::config::load_config_from;
+use coding_agent::config::{config_file_sets_model, load_config_from};
 use tempfile::TempDir;
+
+#[test]
+fn config_file_detects_configured_model() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.toml");
+
+    // No file at all.
+    assert!(!config_file_sets_model(&path));
+
+    // File without a model key.
+    std::fs::write(&path, "thinking = \"low\"\n").unwrap();
+    assert!(!config_file_sets_model(&path));
+
+    // Empty model value does not count as configured.
+    std::fs::write(&path, "model = \"\"\n").unwrap();
+    assert!(!config_file_sets_model(&path));
+
+    // Non-empty model counts.
+    std::fs::write(&path, "model = \"qwen/qwen4-35b-a3b\"\n").unwrap();
+    assert!(config_file_sets_model(&path));
+}
 
 #[test]
 fn config_invalid_toml_returns_defaults() {

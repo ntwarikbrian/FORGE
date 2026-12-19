@@ -38,13 +38,7 @@ impl OpenAIChatProvider {
                 return Ok(key.to_string());
             }
         }
-        let env_var = match model.provider.as_str() {
-            "openrouter" => "OPENROUTER_API_KEY",
-            "groq" => "GROQ_API_KEY",
-            "together" => "TOGETHER_API_KEY",
-            "deepseek" => "DEEPSEEK_API_KEY",
-            _ => "OPENAI_API_KEY",
-        };
+        let env_var = crate::providers::api_key_env_var(&model.provider);
         std::env::var(env_var).map_err(|_| {
             anyhow::anyhow!(
                 "No API key for provider '{}'. Set {} or pass api_key.",
@@ -101,10 +95,7 @@ fn stream_openai_chat(
 
         // OpenRouter-specific headers
         if model.base_url.contains("openrouter.ai") {
-            headers.insert(
-                "HTTP-Referer",
-                "https://github.com/forge".parse().unwrap(),
-            );
+            headers.insert("HTTP-Referer", "https://github.com/forge".parse().unwrap());
             headers.insert("X-Title", "forge".parse().unwrap());
         }
 

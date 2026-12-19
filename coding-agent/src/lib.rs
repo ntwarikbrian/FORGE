@@ -6,6 +6,7 @@ pub mod permissions;
 pub mod rpc;
 pub mod serve;
 pub mod session;
+pub mod setup;
 pub mod skills;
 pub mod system_prompt;
 pub mod tools;

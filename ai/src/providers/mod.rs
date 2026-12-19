@@ -74,6 +74,22 @@ pub fn clear_api_providers() {
 // Built-in provider registration
 // ---------------------------------------------------------------------------
 
+/// Environment variable holding the API key for a provider.
+///
+/// Used both when resolving credentials at startup and when a provider is
+/// selected later (for example via `/model` in the TUI).
+pub fn api_key_env_var(provider: &str) -> &'static str {
+    match provider {
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        "groq" => "GROQ_API_KEY",
+        "together" => "TOGETHER_API_KEY",
+        "deepseek" => "DEEPSEEK_API_KEY",
+        "nvidia" => "NVIDIA_API_KEY",
+        _ => "OPENAI_API_KEY",
+    }
+}
+
 /// Register all built-in providers. Call once at startup.
 pub fn register_builtin_providers() {
     register_api_provider(Arc::new(openai_responses::OpenAIResponsesProvider::new()));

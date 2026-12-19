@@ -1,6 +1,6 @@
 //! Built-in model catalog — ported from models.generated.ts
 //!
-//! Providers included: anthropic, openai, openrouter.
+//! Providers included: anthropic, openai, openrouter, nvidia.
 
 use crate::types::{known_api, Model, ModelCost};
 
@@ -51,6 +51,7 @@ const TI: &[&str] = &["text", "image"];
 const T: &[&str] = &["text"];
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
+const NVIDIA_URL: &str = "https://integrate.api.nvidia.com/v1";
 
 const AN: Prov = Prov {
     api: AM,
@@ -66,6 +67,11 @@ const RO: Prov = Prov {
     api: OC,
     provider: "openrouter",
     base_url: OPENROUTER_URL,
+};
+const NV: Prov = Prov {
+    api: OC,
+    provider: "nvidia",
+    base_url: NVIDIA_URL,
 };
 
 pub fn builtin_models() -> Vec<Model> {
@@ -1158,6 +1164,190 @@ pub fn builtin_models() -> Vec<Model> {
                 cost_cw: 0.0,
                 ctx: 262_144,
                 max_tok: 32_768,
+            },
+        ),
+        // -----------------------------------------------------------------------
+        // nvidia (NVIDIA NIM, via OpenAI-compatible Chat Completions)
+        // Model IDs from https://integrate.api.nvidia.com/v1/models
+        // -----------------------------------------------------------------------
+        m(
+            "qwen/qwen4-35b-a3b",
+            "Qwen4 35B A3B",
+            NV,
+            true,
+            TI,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 1_048_576,
+                max_tok: 32_768,
+            },
+        ),
+        m(
+            "moonshotai/kimi-k3.1-pro",
+            "Kimi K3.1 Pro",
+            NV,
+            true,
+            TI,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 1_048_576,
+                max_tok: 32_768,
+            },
+        ),
+        m(
+            "z-ai/glm-5.3-flash",
+            "GLM 5.3 Flash",
+            NV,
+            true,
+            T,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 131_072,
+                max_tok: 32_768,
+            },
+        ),
+        m(
+            "minimaxai/minimax-m3.1-flash",
+            "MiniMax M3.1 Flash",
+            NV,
+            true,
+            T,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 131_072,
+                max_tok: 32_768,
+            },
+        ),
+        m(
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "Nemotron 3.5 Lightning 30B A3B",
+            NV,
+            true,
+            T,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 131_072,
+                max_tok: 32_768,
+            },
+        ),
+        m(
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "Nemotron 3.5 Super VL 120B A12B",
+            NV,
+            true,
+            TI,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 131_072,
+                max_tok: 32_768,
+            },
+        ),
+        m(
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "Nemotron 3 Ultra 550B A55B",
+            NV,
+            true,
+            T,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 131_072,
+                max_tok: 32_768,
+            },
+        ),
+        m(
+            "nvidia/nemotron-3.5-bolt-e4b",
+            "Nemotron 3.5 Bolt E4B",
+            NV,
+            false,
+            T,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 131_072,
+                max_tok: 16_384,
+            },
+        ),
+        m(
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+            "Nemotron 3 Nano Omni 30B A3B Reasoning",
+            NV,
+            true,
+            TI,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 131_072,
+                max_tok: 32_768,
+            },
+        ),
+        m(
+            "stepfun-ai/step-5-preview",
+            "Step 5 Preview",
+            NV,
+            false,
+            T,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 131_072,
+                max_tok: 16_384,
+            },
+        ),
+        m(
+            "thinkingmachines/inkling-2-mini",
+            "Inkling 2 Mini",
+            NV,
+            false,
+            T,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 131_072,
+                max_tok: 16_384,
+            },
+        ),
+        m(
+            "poolside/laguna-xs-2.1",
+            "Laguna XS 2.1",
+            NV,
+            false,
+            T,
+            Limits {
+                cost_in: 0.0,
+                cost_out: 0.0,
+                cost_cr: 0.0,
+                cost_cw: 0.0,
+                ctx: 131_072,
+                max_tok: 16_384,
             },
         ),
     ]

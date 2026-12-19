@@ -125,7 +125,17 @@ async fn main() -> Result<()> {
         None
     };
 
-    let built = build_agent(AgentBuildConfig {
+    // Interactive startup: if no model has been explicitly configured yet,
+    // show the provider guide (NVIDIA and others) instead of silently using
+    // the built-in default.
+    if prompt_arg.is_none() && !coding_agent::config::has_configured_model(cli.model.as_deref()) {
+        coding_agent::setup::print_setup_message(Some(
+            "No model is selected. Pick one with --model, FORGE_MODEL, or ~/.forge/config.toml.",
+        ));
+        std::process::exit(1);
+    }
+
+    let built = match build_agent(AgentBuildConfig {
         model_id: cli.model,
         system_prompt: cli.system_prompt,
         tools: cli.tools,
@@ -136,7 +146,17 @@ async fn main() -> Result<()> {
         no_skills: cli.no_skills,
         skill_paths: cli.skill_paths,
     })
-    .await?;
+    .await
+    {
+        Ok(built) => built,
+        Err(err) => {
+            if let Some(nc) = err.downcast_ref::<coding_agent::setup::NotConfigured>() {
+                coding_agent::setup::print_setup_message(Some(&nc.detail));
+                std::process::exit(1);
+            }
+            return Err(err);
+        }
+    };
 
     let agent = built.agent;
     let config = built.config;

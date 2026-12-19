@@ -74,6 +74,40 @@ pub fn load_config() -> ForgeConfig {
     load_config_from(&path)
 }
 
+/// True if `~/.forge/config.toml` at `path` sets a non-empty `model`.
+pub fn config_file_sets_model(path: &Path) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => toml::from_str::<toml::Value>(&contents)
+            .ok()
+            .and_then(|v| {
+                v.get("model")
+                    .and_then(|m| m.as_str())
+                    .map(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// True if a model has been explicitly selected via `--model`, `FORGE_MODEL`,
+/// or `model = "..."` in `~/.forge/config.toml`.
+pub fn has_configured_model(cli_model: Option<&str>) -> bool {
+    if cli_model.map(|m| !m.trim().is_empty()).unwrap_or(false) {
+        return true;
+    }
+    if std::env::var("FORGE_MODEL")
+        .map(|m| !m.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let path = std::path::PathBuf::from(home)
+        .join(".forge")
+        .join("config.toml");
+    config_file_sets_model(&path)
+}
+
 /// Load config from a specific path, falling back to defaults on any error.
 pub fn load_config_from(path: &Path) -> ForgeConfig {
     match std::fs::read_to_string(path) {

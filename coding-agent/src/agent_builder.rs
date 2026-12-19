@@ -5,12 +5,13 @@ use std::sync::Arc;
 use agent::types::AgentTool;
 use agent::{Agent, AgentOptions, AgentStateInit};
 use ai::types::Model;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 
 use agent::orchestrator::OrchestratorState;
 
 use crate::config::{load_config, ForgeConfig};
 use crate::permissions::{self, PermissionService};
+use crate::setup;
 use crate::skills::{self, Skill};
 use crate::tools;
 
@@ -52,8 +53,19 @@ pub async fn build_agent(build_config: AgentBuildConfig) -> Result<BuiltAgent> {
     // Resolve model: explicit > FORGE_MODEL env > config > default
     let model_id = build_config
         .model_id
-        .or_else(|| std::env::var("FORGE_MODEL").ok())
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            std::env::var("FORGE_MODEL")
+                .ok()
+                .filter(|m| !m.trim().is_empty())
+        })
         .unwrap_or_else(|| config.model.clone());
+    let model_id = model_id.trim().to_string();
+    if model_id.is_empty() {
+        return Err(setup::not_configured(
+            "No model is selected. Pass --model <MODEL_ID>, set FORGE_MODEL, or add `model = \"...\"` to ~/.forge/config.toml.",
+        ));
+    }
 
     let max_turns: Option<u32> = std::env::var("FORGE_MAX_TURNS")
         .ok()
@@ -72,19 +84,29 @@ pub async fn build_agent(build_config: AgentBuildConfig) -> Result<BuiltAgent> {
         .unwrap_or(10usize);
     ai::concurrency::init(max_api);
 
-    let model = ai::models::find_model(&model_id)
-        .ok_or_else(|| anyhow!("Model '{}' not found in registry", model_id))?;
+    let model = ai::models::find_model(&model_id).ok_or_else(|| {
+        setup::not_configured(format!(
+            "Model '{}' was not found. Run `forge models` to see available model IDs.",
+            model_id
+        ))
+    })?;
     let mut model: Model = (*model).clone();
 
     // Collect startup messages instead of printing directly
     let mut startup_messages = Vec::new();
 
-    // Resolve API key / auth based on model provider.
-    let codex_auth: Option<Arc<ai::codex_auth::CodexAuth>> = if model.provider == "anthropic"
-        || std::env::var("OPENAI_API_KEY").is_ok()
+    let env_key_for = |provider: &str| -> Option<String> {
+        std::env::var(ai::providers::api_key_env_var(provider))
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+    };
+    let openai_env_key = env_key_for("openai");
+
+    // Resolve API key / auth based on model provider. Codex OAuth only works
+    // against OpenAI's ChatGPT backend, so never use it for other providers.
+    let codex_auth: Option<Arc<ai::codex_auth::CodexAuth>> = if model.provider == "openai"
+        && openai_env_key.is_none()
     {
-        None
-    } else {
         match ai::codex_auth::CodexAuth::load() {
             Ok(auth) => {
                 startup_messages.push("[auth] Using Codex OAuth (~/.codex/auth.json)".to_string());
@@ -92,6 +114,8 @@ pub async fn build_agent(build_config: AgentBuildConfig) -> Result<BuiltAgent> {
             }
             Err(_) => None,
         }
+    } else {
+        None
     };
 
     // When using Codex OAuth, redirect requests to the ChatGPT backend.
@@ -105,64 +129,61 @@ pub async fn build_agent(build_config: AgentBuildConfig) -> Result<BuiltAgent> {
         }
     }
 
-    // Validate auth
+    // Validate auth. Missing credentials are reported as `NotConfigured` so
+    // main can print the provider setup guide instead of a bare error.
+    let missing_key = |provider: &str| -> anyhow::Error {
+        let env_var = ai::providers::api_key_env_var(provider);
+        setup::not_configured(format!(
+            "No API key for model '{}' (provider: {}). Set {} or pick another model.",
+            model_id, provider, env_var
+        ))
+    };
+
     let explicit_api_key: Option<String> = match model.provider.as_str() {
-        "anthropic" => Some(std::env::var("ANTHROPIC_API_KEY").map_err(|_| {
-            anyhow!(
-                "ANTHROPIC_API_KEY not set (required for model '{}')",
-                model_id
-            )
-        })?),
-        "openrouter" => Some(std::env::var("OPENROUTER_API_KEY").map_err(|_| {
-            anyhow!(
-                "OPENROUTER_API_KEY not set (required for model '{}')",
-                model_id
-            )
-        })?),
-        "groq" => Some(
-            std::env::var("GROQ_API_KEY")
-                .map_err(|_| anyhow!("GROQ_API_KEY not set (required for model '{}')", model_id))?,
-        ),
-        "together" => Some(std::env::var("TOGETHER_API_KEY").map_err(|_| {
-            anyhow!(
-                "TOGETHER_API_KEY not set (required for model '{}')",
-                model_id
-            )
-        })?),
-        "deepseek" => Some(std::env::var("DEEPSEEK_API_KEY").map_err(|_| {
-            anyhow!(
-                "DEEPSEEK_API_KEY not set (required for model '{}')",
-                model_id
-            )
-        })?),
+        "anthropic" | "openrouter" | "groq" | "together" | "deepseek" | "nvidia" => {
+            let provider = model.provider.as_str();
+            Some(env_key_for(provider).ok_or_else(|| missing_key(provider))?)
+        }
         _ => {
-            let env_key = std::env::var("OPENAI_API_KEY").ok();
-            if env_key.is_none() && codex_auth.is_none() {
-                return Err(anyhow!(
-                    "No API key for model '{}'. Set OPENAI_API_KEY or run `codex login`.",
+            if openai_env_key.is_none() && codex_auth.is_none() {
+                return Err(setup::not_configured(format!(
+                    "No API key for model '{}' (provider: openai). Set OPENAI_API_KEY or run `codex login`.",
                     model_id
-                ));
+                )));
             }
-            env_key
+            openai_env_key
         }
     };
 
-    // Build get_api_key closure (shared between agent and orchestration tools)
+    // Build get_api_key closure (shared between agent and orchestration tools).
+    // Keys are resolved per requested provider, so switching providers with
+    // `/model` in the TUI picks up the right environment variable.
     let get_api_key: agent::types::GetApiKeyFn = {
         let codex = codex_auth.clone();
         let key = explicit_api_key.clone();
-        Arc::new(move |_provider: String| {
+        let main_provider = model.provider.clone();
+        Arc::new(move |provider: String| {
             let codex = codex.clone();
             let key = key.clone();
+            let main_provider = main_provider.clone();
             Box::pin(async move {
-                if let Some(k) = key {
-                    return Some(k);
+                if provider == main_provider {
+                    if let Some(k) = key {
+                        return Some(k);
+                    }
                 }
-                if let Some(ref auth) = codex {
-                    match auth.access_token().await {
-                        Ok(token) => return Some(token),
-                        Err(e) => {
-                            eprintln!("Warning: Codex OAuth error: {}", e);
+                if let Ok(k) = std::env::var(ai::providers::api_key_env_var(&provider)) {
+                    if !k.trim().is_empty() {
+                        return Some(k);
+                    }
+                }
+                if provider == "openai" {
+                    if let Some(ref auth) = codex {
+                        match auth.access_token().await {
+                            Ok(token) => return Some(token),
+                            Err(e) => {
+                                eprintln!("Warning: Codex OAuth error: {}", e);
+                            }
                         }
                     }
                 }
