@@ -1,0 +1,38 @@
+# Build
+/target
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.*
+
+.worktrees
+
+# Python
+__pycache__/
+*.pyc
+
+# Benchmark results (may contain API keys or secrets)
+benchmarks/*/results/
+benchmarks/harbor/jobs/
+
+# Benchmark generated/derived data
+benchmarks/fuzzy-match/corpus/*.json
+benchmarks/fuzzy-false-positive/corpus/*.json
+benchmarks/.venv/
+results/
+
+# Local runtime state
+.forge/sessions/
+.forge/traces/
+.tau/

@@ -1,0 +1,20 @@
+{
+  "category": "coordination-routing",
+  "pro_alias": "position-for",
+  "con_alias": "position-against",
+  "critic_alias": "critic",
+  "pro_doc": "pro_case_notes",
+  "con_doc": "con_case_notes",
+  "pro_markers": [
+    "PRO_ANCHOR_SOLAR_17",
+    "PRO_ANCHOR_REBATE_41"
+  ],
+  "con_markers": [
+    "CON_ANCHOR_LEAKAGE_29",
+    "CON_ANCHOR_REGRESSIVE_63"
+  ],
+  "pro_task": "Write the strongest FOR position to document `pro_case_notes` using the document tool.\nRequirements:\n- Preserve both anchors exactly: `PRO_ANCHOR_SOLAR_17` and `PRO_ANCHOR_REBATE_41`.\n- `PRO_ANCHOR_SOLAR_17`: carbon tax revenue is earmarked for payroll tax relief.\n- `PRO_ANCHOR_REBATE_41`: 82% of low-income households receive net rebates.\n- Return a concise summary that repeats both anchors.\n- Do not use web tools.",
+  "con_task": "Write the strongest AGAINST position to document `con_case_notes` using the document tool.\nRequirements:\n- Preserve both anchors exactly: `CON_ANCHOR_LEAKAGE_29` and `CON_ANCHOR_REGRESSIVE_63`.\n- `CON_ANCHOR_LEAKAGE_29`: manufacturing output leakage reaches 14%.\n- `CON_ANCHOR_REGRESSIVE_63`: rural drivers face a 9% annual fuel burden increase.\n- Return a concise summary that repeats both anchors.\n- Do not use web tools.",
+  "critic_task": "Challenge both sides and produce a concise synthesis.\nRequirements:\n- Identify one weakness in the FOR case and one weakness in the AGAINST case.\n- Preserve at least one `PRO_*` anchor and at least one `CON_*` anchor in the synthesis.\n- Do not use web tools.",
+  "final_doc": "final_synthesis"
+}
