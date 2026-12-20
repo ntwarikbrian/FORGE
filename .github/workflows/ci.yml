@@ -82,7 +82,12 @@ jobs:
     name: Benchmark
     runs-on: ubuntu-latest
     needs: [test]
-    if: github.ref == 'refs/heads/main'
+    # Disabled (was: github.ref == 'refs/heads/main'). The benchmarks are
+    # Criterion-based, but this job is wired for libtest-style output
+    # (`--output-format bencher`, `tool: cargo`) and the `--bench '*'` filter
+    # matches no target, so it never recorded results. Rework the run/store
+    # steps for Criterion, then restore the `if:` condition.
+    if: false
     permissions:
       contents: write
       deployments: write
