@@ -5,6 +5,7 @@ mod dialog;
 mod editor;
 mod layout;
 mod model;
+mod model_picker;
 mod msg;
 mod panes;
 mod sidebar;
@@ -34,6 +35,8 @@ pub struct TuiRunConfig {
     pub skills: Vec<Skill>,
     pub permission_service: Arc<PermissionService>,
     pub initial_messages: Vec<AgentMessage>,
+    /// Show the model picker popup on startup (missing model or API key).
+    pub needs_setup: bool,
 }
 
 /// Run the interactive TUI.
@@ -51,6 +54,7 @@ pub async fn run(agent: Arc<Agent>, config: TuiRunConfig) -> Result<()> {
             skills: config.skills,
             permission_service: Arc::clone(&config.permission_service),
             initial_messages: config.initial_messages,
+            needs_setup: config.needs_setup,
         },
     );
 

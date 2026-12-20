@@ -39,6 +39,7 @@ pub async fn run_serve(
         permission_prompt_fn: None,
         no_skills: false,
         skill_paths: vec![],
+        allow_unconfigured: false,
     })
     .await?;
 

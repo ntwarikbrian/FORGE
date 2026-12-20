@@ -8,6 +8,7 @@ pub enum FocusHint {
     Sidebar,
     ThreadModal,
     Permission,
+    Picker,
 }
 
 pub fn render_status_bar(width: usize, hint: FocusHint, warning: Option<&str>) -> String {
@@ -29,6 +30,7 @@ pub fn render_status_bar(width: usize, hint: FocusHint, warning: Option<&str>) -
         FocusHint::Sidebar => "j/k navigate | enter inspect | esc editor | tab editor",
         FocusHint::ThreadModal => "j/k scroll | esc close | g/G top/bottom",
         FocusHint::Permission => "a allow | s session | d deny | esc cancel",
+        FocusHint::Picker => "↑/↓ navigate | enter/click select | esc close",
     };
 
     // Indent to align with chat content (2 spaces matching input prompt indent)

@@ -32,7 +32,11 @@ benchmarks/fuzzy-false-positive/corpus/*.json
 benchmarks/.venv/
 results/
 
-# Local runtime state
-.forge/sessions/
-.forge/traces/
+# Local runtime state — sessions, traces, and local config are never committed.
+# Patterns are depth-independent (`**/`) so a `.forge` created by running the CLI
+# from any subdirectory (e.g. `coding-agent/.forge`) is ignored too. `.forge/skills/`
+# is tracked and stays tracked.
+**/.forge/sessions/
+**/.forge/traces/
+**/.forge/config.toml
 .tau/

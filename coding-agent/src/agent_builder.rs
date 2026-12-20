@@ -26,6 +26,9 @@ pub struct AgentBuildConfig {
     pub permission_prompt_fn: Option<permissions::PromptFn>,
     pub no_skills: bool,
     pub skill_paths: Vec<String>,
+    /// Interactive TUI startup may launch without a configured model/API key
+    /// and let the user configure it in the model picker popup.
+    pub allow_unconfigured: bool,
 }
 
 /// Result of building an agent — the agent plus resolved metadata.
@@ -41,6 +44,9 @@ pub struct BuiltAgent {
     pub orchestrator: Arc<OrchestratorState>,
     /// Startup messages (warnings, info) to display to the user.
     pub startup_messages: Vec<String>,
+    /// True when the interactive TUI must ask the user to pick a model / enter
+    /// an API key before chatting.
+    pub needs_setup: bool,
 }
 
 /// Build an Agent with all provider/key/model resolution handled.
@@ -51,6 +57,7 @@ pub async fn build_agent(build_config: AgentBuildConfig) -> Result<BuiltAgent> {
     let config = load_config();
 
     // Resolve model: explicit > FORGE_MODEL env > config > default
+    let model_configured = crate::config::has_configured_model(build_config.model_id.as_deref());
     let model_id = build_config
         .model_id
         .filter(|m| !m.trim().is_empty())
@@ -61,11 +68,18 @@ pub async fn build_agent(build_config: AgentBuildConfig) -> Result<BuiltAgent> {
         })
         .unwrap_or_else(|| config.model.clone());
     let model_id = model_id.trim().to_string();
-    if model_id.is_empty() {
+    let mut needs_setup = !model_configured;
+    let model_id = if !model_configured && build_config.allow_unconfigured {
+        // Launch the TUI with a placeholder from the catalog; the model picker
+        // popup will make the user choose (and configure) a provider.
+        "qwen/qwen4-35b-a3b".to_string()
+    } else if model_id.is_empty() {
         return Err(setup::not_configured(
             "No model is selected. Pass --model <MODEL_ID>, set FORGE_MODEL, or add `model = \"...\"` to ~/.forge/config.toml.",
         ));
-    }
+    } else {
+        model_id
+    };
 
     let max_turns: Option<u32> = std::env::var("FORGE_MAX_TURNS")
         .ok()
@@ -142,16 +156,29 @@ pub async fn build_agent(build_config: AgentBuildConfig) -> Result<BuiltAgent> {
     let explicit_api_key: Option<String> = match model.provider.as_str() {
         "anthropic" | "openrouter" | "groq" | "together" | "deepseek" | "nvidia" => {
             let provider = model.provider.as_str();
-            Some(env_key_for(provider).ok_or_else(|| missing_key(provider))?)
+            match env_key_for(provider) {
+                Some(key) => Some(key),
+                None if build_config.allow_unconfigured => {
+                    needs_setup = true;
+                    None
+                }
+                None => return Err(missing_key(provider)),
+            }
         }
         _ => {
             if openai_env_key.is_none() && codex_auth.is_none() {
-                return Err(setup::not_configured(format!(
-                    "No API key for model '{}' (provider: openai). Set OPENAI_API_KEY or run `codex login`.",
-                    model_id
-                )));
+                if build_config.allow_unconfigured {
+                    needs_setup = true;
+                    None
+                } else {
+                    return Err(setup::not_configured(format!(
+                        "No API key for model '{}' (provider: openai). Set OPENAI_API_KEY or run `codex login`.",
+                        model_id
+                    )));
+                }
+            } else {
+                openai_env_key
             }
-            openai_env_key
         }
     };
 
@@ -369,5 +396,6 @@ pub async fn build_agent(build_config: AgentBuildConfig) -> Result<BuiltAgent> {
         permission_service,
         orchestrator,
         startup_messages,
+        needs_setup,
     })
 }

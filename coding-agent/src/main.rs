@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -89,6 +89,7 @@ fn default_trace_dir() -> PathBuf {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    coding_agent::config::load_saved_api_keys();
     let cli = Cli::parse();
 
     // Dispatch subcommands
@@ -125,10 +126,17 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Interactive startup: if no model has been explicitly configured yet,
-    // show the provider guide (NVIDIA and others) instead of silently using
-    // the built-in default.
-    if prompt_arg.is_none() && !coding_agent::config::has_configured_model(cli.model.as_deref()) {
+    // Interactive startup: in a real terminal the TUI opens with a model picker
+    // popup when no model/API key is configured. Piped/non-TTY invocations
+    // (scripts, tests) still get the plain setup guide and a non-zero exit.
+    let interactive_tui = prompt_arg.is_none();
+    let interactive_tty = interactive_tui
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal();
+    if interactive_tui
+        && !interactive_tty
+        && !coding_agent::config::has_configured_model(cli.model.as_deref())
+    {
         coding_agent::setup::print_setup_message(Some(
             "No model is selected. Pick one with --model, FORGE_MODEL, or ~/.forge/config.toml.",
         ));
@@ -145,6 +153,7 @@ async fn main() -> Result<()> {
         permission_prompt_fn,
         no_skills: cli.no_skills,
         skill_paths: cli.skill_paths,
+        allow_unconfigured: interactive_tty,
     })
     .await
     {
@@ -164,6 +173,7 @@ async fn main() -> Result<()> {
     let model_id = built.model_id;
     let model_provider = built.model_provider;
     let tool_names = built.tool_names;
+    let needs_setup = built.needs_setup;
     let system_prompt_hash = sha256_prefix(&built.system_prompt_text);
     let max_turns = std::env::var("FORGE_MAX_TURNS")
         .ok()
@@ -407,6 +417,7 @@ async fn main() -> Result<()> {
                 skills,
                 permission_service: built.permission_service,
                 initial_messages: initial_messages_for_tui,
+                needs_setup,
             },
         )
         .await?;

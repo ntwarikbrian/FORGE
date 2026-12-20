@@ -10,6 +10,7 @@ use super::anim::GradientSpinner;
 use super::chat::tools::{extract_tool_body, extract_tool_detail};
 use super::chat::{AssistantMessage, ChatMessage, ToolCallMessage, ToolStatus, UserMessage};
 use super::layout;
+use super::model_picker::{ModelPicker, PickerAction};
 use super::msg::ForgeMsg;
 use super::panes::{
     ChatAction, ChatPane, EditorPane, SidebarAction, SidebarData, SidebarPane, SidebarThreadData,
@@ -83,6 +84,7 @@ pub struct ForgeConfig {
     pub skills: Vec<Skill>,
     pub permission_service: Arc<PermissionService>,
     pub initial_messages: Vec<AgentMessage>,
+    pub needs_setup: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -144,6 +146,9 @@ pub struct ForgeModel {
     thread_entries: Vec<ThreadEntry>,
     thread_messages: HashMap<String, Vec<ChatMessage>>,
     thread_streaming: HashMap<String, StreamingState>,
+
+    // Model/provider picker popup
+    picker: ModelPicker,
 }
 
 impl ForgeModel {
@@ -174,6 +179,11 @@ impl ForgeModel {
                 visible: false,
             },
         );
+
+        let mut picker = ModelPicker::new();
+        if config.needs_setup {
+            picker.open(true, Some(&config.model_id));
+        }
 
         Self {
             scene,
@@ -208,6 +218,58 @@ impl ForgeModel {
             thread_entries: Vec::new(),
             thread_messages: HashMap::new(),
             thread_streaming: HashMap::new(),
+            picker,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Model picker popup actions
+    // -----------------------------------------------------------------------
+
+    fn open_model_picker(&mut self, required: bool, preselect: Option<&str>) {
+        self.picker.open(required, preselect);
+    }
+
+    fn apply_picker_action(&mut self, action: PickerAction) -> Cmd {
+        match action {
+            PickerAction::None => None,
+            PickerAction::Close => self.scene.set_focus("editor"),
+            PickerAction::SelectModel {
+                provider,
+                model_id,
+                notice,
+            } => {
+                ai::register_builtin_providers();
+                let model = ai::models::get_model(&provider, &model_id)
+                    .or_else(|| ai::models::find_model(&model_id));
+                let Some(model) = model else {
+                    self.picker.open = true;
+                    self.picker.required = true;
+                    self.picker.error = Some(format!("Model '{}' was not found", model_id));
+                    return None;
+                };
+                let id = model.id.clone();
+                let ctx = model.context_window;
+                self.agent.set_model((*model).clone());
+                self.model_id = id.clone();
+                self.context_window = ctx;
+                if let Some(notice) = notice {
+                    self.push_system_msg(&format!("[setup] {}", notice));
+                }
+                if let Err(e) = crate::config::save_default_model(&id) {
+                    self.push_system_msg(&format!(
+                        "[warn] could not save default model to ~/.forge/config.toml: {}",
+                        e
+                    ));
+                }
+                self.push_system_msg(&format!(
+                    "[model: {}] Configuration ready. Type a message to chat.",
+                    id
+                ));
+                self.sync_sidebar();
+                self.refresh_chat_content();
+                self.reset_to_editor()
+            }
         }
     }
 
@@ -659,7 +721,7 @@ impl ForgeModel {
                 let commands = [
                     ("/help", "Show this help"),
                     ("/clear", "Clear output"),
-                    ("/model <id>", "Switch model"),
+                    ("/model [id]", "Switch model (opens picker without id)"),
                     ("/thinking <level>", "Set thinking: off|low|medium|high"),
                     ("/skills", "List available skills"),
                     ("/compact", "Show token/context stats"),
@@ -702,10 +764,8 @@ impl ForgeModel {
             }
             "/model" => {
                 if args.is_empty() {
-                    self.push_system_msg(&format!(
-                        "Current model: {}\nUsage: /model <model-id>",
-                        self.model_id
-                    ));
+                    let current = self.model_id.clone();
+                    self.open_model_picker(false, Some(&current));
                 } else {
                     ai::register_builtin_providers();
                     match ai::models::find_model(args) {
@@ -1625,6 +1685,42 @@ impl Model for ForgeModel {
             return None;
         }
 
+        // 2b. Model picker popup — modal, intercepts all input except quit keys
+        if self.picker.open {
+            match &msg {
+                Msg::KeyPress(key) => {
+                    let is_ctrl = key.modifiers.contains(Modifiers::CTRL);
+                    let is_quit =
+                        is_ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'));
+                    if !is_quit {
+                        let action = self.picker.handle_key(key, self.height);
+                        return self.apply_picker_action(action);
+                    }
+                }
+                Msg::Paste(text) => {
+                    self.picker.handle_paste(text);
+                    return None;
+                }
+                Msg::MouseClick(mouse) => {
+                    let action = self.picker.handle_click(
+                        mouse.x,
+                        mouse.y,
+                        self.width,
+                        self.height,
+                    );
+                    return self.apply_picker_action(action);
+                }
+                Msg::MouseWheel(mouse) => {
+                    if matches!(mouse.button, MouseButton::WheelUp | MouseButton::WheelDown) {
+                        self.picker.handle_wheel(mouse.button);
+                    }
+                    return None;
+                }
+                Msg::MouseRelease(_) | Msg::MouseMotion(_) => return None,
+                _ => {}
+            }
+        }
+
         // 3. Global keys — intercepted before Scene
         if let Msg::KeyPress(key) = &msg {
             // Reset ctrl-c counter on any non-ctrl-c key
@@ -1739,7 +1835,9 @@ impl ForgeModel {
                 .unwrap_or_default()
         };
 
-        let focus_hint = if !self.perm_queue.is_empty() {
+        let focus_hint = if self.picker.open {
+            FocusHint::Picker
+        } else if !self.perm_queue.is_empty() {
             FocusHint::Permission
         } else {
             match self.scene.focused() {
@@ -1756,6 +1854,11 @@ impl ForgeModel {
         let bottom_h = h.saturating_sub(chat_h);
         view.regions
             .push((Rect::new(0, chat_h, w, bottom_h), bottom));
+
+        // Model/provider setup popup painted above everything else.
+        if let Some(popup) = self.picker.render(self.width, self.height) {
+            view.regions.push(popup);
+        }
 
         view.with_alt_screen()
     }
@@ -1781,5 +1884,130 @@ impl ForgeModel {
             .padding(&[0, 1])
             .width(chat_w as u16)
             .render(&[&box_content])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::test_env::{Guard as EnvGuard, LOCK as ENV_LOCK};
+    use crate::tui::model_picker::PickerStage;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: Modifiers::empty(),
+            is_repeat: false,
+        }
+    }
+
+    fn mock_agent(model: ai::types::Model) -> Arc<Agent> {
+        Arc::new(Agent::new(agent::AgentOptions {
+            initial_state: Some(agent::AgentStateInit {
+                model: Some(model),
+                system_prompt: Some(String::new()),
+                thinking_level: Some(ThinkingLevel::Off),
+                tools: Some(Vec::new()),
+            }),
+            convert_to_llm: None,
+            transform_context: None,
+            stream_fn: None,
+            steering_mode: None,
+            follow_up_mode: None,
+            session_id: None,
+            get_api_key: None,
+            thinking_budgets: None,
+            max_turns: None,
+        }))
+    }
+
+    #[test]
+    fn startup_popup_click_provider_enter_key_then_chat_is_ready() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = EnvGuard::new();
+        ai::register_builtin_providers();
+
+        let placeholder = ai::models::find_model("qwen/qwen4-35b-a3b").expect("catalog model");
+        let agent = mock_agent((*placeholder).clone());
+        let mut model = ForgeModel::new(
+            Arc::clone(&agent),
+            ForgeConfig {
+                model_id: placeholder.id.clone(),
+                context_window: placeholder.context_window,
+                session_file: None,
+                session_manager: SessionManager::new(env.home().join("sessions")),
+                skills: Vec::new(),
+                permission_service: Arc::new(PermissionService::new(&HashMap::new(), true)),
+                initial_messages: Vec::new(),
+                needs_setup: true,
+            },
+        );
+        let _ = model.init();
+
+        // Popup is open on startup, above the chat, with mouse-clickable rows.
+        assert!(model.picker.open);
+        assert!(model.picker.required);
+        assert_eq!(model.picker.stage, PickerStage::Providers);
+        assert_eq!(model.picker.rows[0].provider, "nvidia");
+        assert!(!model.picker.rows[0].configured);
+        let view = model.view();
+        let popup = view.regions.last().expect("popup region");
+        assert!(popup.1.contains("choose a provider"), "popup: {}", popup.1);
+
+        // Clicking the first unconfigured provider row opens inline key entry
+        // and does not touch the editor underneath.
+        let (mx, my, _, _) = model.picker.modal_dims(model.width, model.height);
+        let click = Msg::MouseClick(MouseEvent {
+            x: mx + 4,
+            y: my + 4,
+            button: MouseButton::Left,
+            modifiers: Modifiers::empty(),
+        });
+        let _ = model.update(click);
+        assert_eq!(model.picker.stage, PickerStage::ApiKey);
+        assert_eq!(model.picker.key_provider.as_deref(), Some("nvidia"));
+        assert_eq!(model.picker.key_env, "NVIDIA_API_KEY");
+
+        for ch in "nvapi-flow-test".chars() {
+            let _ = model.update(Msg::KeyPress(key(KeyCode::Char(ch))));
+        }
+        assert_eq!(model.picker.key_input, "nvapi-flow-test");
+        assert_eq!(
+            model.scene.pane_as::<EditorPane>("editor").unwrap().value(),
+            "",
+            "typing in the popup must not leak into the editor"
+        );
+
+        // Enter saves the key, closes the popup, applies the model and hands
+        // focus back to the editor so the user can continue straight into chat.
+        let _ = model.update(Msg::KeyPress(key(KeyCode::Enter)));
+        assert!(!model.picker.open);
+        assert_eq!(model.model_id, placeholder.id);
+        assert_eq!(agent.with_state(|s| s.model.id.clone()), placeholder.id);
+        assert_eq!(
+            std::env::var("NVIDIA_API_KEY").unwrap(),
+            "nvapi-flow-test"
+        );
+        assert_eq!(model.scene.focused(), Some("editor"));
+        assert!(crate::config::config_file_sets_model(
+            &env.home().join(".forge").join("config.toml")
+        ));
+        let view = model.view();
+        assert!(
+            !view
+                .regions
+                .iter()
+                .any(|(_, text)| text.contains("choose a provider")),
+            "popup should be gone after setup"
+        );
+
+        for ch in "hi".chars() {
+            let _ = model.update(Msg::KeyPress(key(KeyCode::Char(ch))));
+        }
+        assert_eq!(
+            model.scene.pane_as::<EditorPane>("editor").unwrap().value(),
+            "hi",
+            "editor should accept chat input immediately after setup"
+        );
     }
 }
