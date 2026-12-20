@@ -1493,6 +1493,16 @@ impl ForgeModel {
                 None
             }
 
+            AgentEvent::ModelFallback { from, to, reason } => {
+                let reason = reason.chars().take(140).collect::<String>();
+                self.push_system_msg(&format!(
+                    "[model] {} is unavailable ({}) — answered with {} for this response. Use /model to switch.",
+                    from, reason, to
+                ));
+                self.refresh_chat_content();
+                None
+            }
+
             _ => None,
         }
     }

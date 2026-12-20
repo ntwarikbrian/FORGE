@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use ai::stream::event_stream;
+use ai::stream::{event_stream, AssistantMessageEventStream};
 use ai::types::{
-    AssistantMessage, ContentBlock, Message, StopReason, ToolResultMessage, UserBlock,
+    AssistantMessage, ContentBlock, Message, Model, StopReason, ToolResultMessage, UserBlock,
 };
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -250,6 +250,131 @@ async fn run_loop(
 // Stream a single assistant response
 // ---------------------------------------------------------------------------
 
+/// How many same-provider fallback models to try before giving up.
+const MAX_MODEL_FALLBACKS: usize = 3;
+
+/// Whether automatic model fallback is enabled.
+///
+/// Set `FORGE_DISABLE_MODEL_FALLBACK=1` (or `true`/`yes`) to turn it off.
+fn model_fallback_enabled() -> bool {
+    !std::env::var("FORGE_DISABLE_MODEL_FALLBACK")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+struct StreamAttempt {
+    message: AssistantMessage,
+    /// True once the stream emitted any content-bearing event (`Start` or an
+    /// update). Falling back is only safe before the first content event, so
+    /// a partially streamed answer is never duplicated.
+    emitted_content: bool,
+}
+
+/// Drive a provider event stream, forwarding start/update events into `context`
+/// and `tx`. Terminal `MessageEnd` emission is left to the caller so it can
+/// decide whether to fall back to another model first.
+async fn drive_assistant_stream(
+    event_stream: AssistantMessageEventStream,
+    model: &Model,
+    context: &mut AgentContext,
+    tx: &mut AgentEventSender,
+    cancel: Option<CancellationToken>,
+) -> StreamAttempt {
+    let mut partial: Option<AssistantMessage> = None;
+    let mut emitted_content = false;
+    let mut pinned = Box::pin(event_stream);
+
+    loop {
+        let event = if let Some(ct) = &cancel {
+            tokio::select! {
+                biased;
+                _ = ct.cancelled() => {
+                    // Cancelled — return partial with Aborted stop reason
+                    let mut msg = partial.unwrap_or_else(|| {
+                        AssistantMessage::zero_usage(
+                            &model.api,
+                            &model.provider,
+                            &model.id,
+                            StopReason::Aborted,
+                        )
+                    });
+                    msg.stop_reason = StopReason::Aborted;
+                    if emitted_content {
+                        if let Some(last) = context.messages.last_mut() {
+                            *last = AgentMessage::Llm(Message::Assistant(msg.clone()));
+                        }
+                    }
+                    return StreamAttempt { message: msg, emitted_content };
+                }
+                event = pinned.next() => event,
+            }
+        } else {
+            pinned.next().await
+        };
+
+        let Some(event) = event else { break };
+
+        match &event {
+            ai::types::AssistantMessageEvent::Start { partial: p } => {
+                partial = Some(p.clone());
+                emitted_content = true;
+                let msg = AgentMessage::Llm(Message::Assistant(p.clone()));
+                context.messages.push(msg.clone());
+                tx.push(AgentEvent::MessageStart { message: msg });
+            }
+            ai::types::AssistantMessageEvent::Done { message, .. } => {
+                // Replace partial in context with final
+                if let Some(last) = context.messages.last_mut() {
+                    *last = AgentMessage::Llm(Message::Assistant(message.clone()));
+                } else {
+                    context
+                        .messages
+                        .push(AgentMessage::Llm(Message::Assistant(message.clone())));
+                }
+                return StreamAttempt {
+                    message: message.clone(),
+                    emitted_content,
+                };
+            }
+            ai::types::AssistantMessageEvent::Error { error: message, .. } => {
+                // Replace a streamed partial with the final error, but leave a
+                // pre-stream context untouched so a fallback can retry cleanly.
+                if emitted_content {
+                    if let Some(last) = context.messages.last_mut() {
+                        *last = AgentMessage::Llm(Message::Assistant(message.clone()));
+                    }
+                }
+                return StreamAttempt {
+                    message: message.clone(),
+                    emitted_content,
+                };
+            }
+            _other => {
+                emitted_content = true;
+                if let Some(partial_msg) = &partial {
+                    let amsg = AgentMessage::Llm(Message::Assistant(partial_msg.clone()));
+                    if let Some(last) = context.messages.last_mut() {
+                        *last = amsg.clone();
+                    }
+                    tx.push(AgentEvent::MessageUpdate {
+                        message: amsg,
+                        assistant_event: Box::new(event.clone()),
+                    });
+                }
+            }
+        }
+    }
+
+    // Stream ended without a terminal event.
+    let msg = partial.unwrap_or_else(|| {
+        AssistantMessage::zero_usage(&model.api, &model.provider, &model.id, StopReason::Error)
+    });
+    StreamAttempt {
+        message: msg,
+        emitted_content,
+    }
+}
+
 async fn stream_assistant_response(
     context: &mut AgentContext,
     config: &AgentLoopConfig,
@@ -310,133 +435,97 @@ async fn stream_assistant_response(
     let mut opts = config.simple_options.clone();
     opts.base.api_key = api_key.or(opts.base.api_key.clone());
 
-    let stream_result = match &config.stream_fn {
-        Some(stream_fn) => (stream_fn)(
-            config.model.clone(),
-            llm_context.clone(),
-            Some(opts.clone()),
-        ),
-        None => ai::stream_simple(&config.model, &llm_context, Some(&opts)),
-    };
-
-    let event_stream = match stream_result {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[agent] stream error: {}", e);
-            let mut msg = AssistantMessage::zero_usage(
-                &config.model.api,
-                &config.model.provider,
-                &config.model.id,
-                StopReason::Error,
-            );
-            msg.error_message = Some(e.to_string());
-            tx.push(AgentEvent::MessageStart {
-                message: AgentMessage::Llm(Message::Assistant(msg.clone())),
-            });
-            tx.push(AgentEvent::MessageEnd {
-                message: AgentMessage::Llm(Message::Assistant(msg.clone())),
-            });
-            return msg;
-        }
-    };
-
-    // Drive the event stream, checking for cancellation
-    let mut partial: Option<AssistantMessage> = None;
-    let mut pinned = Box::pin(event_stream);
+    // The model to try first, plus the same-provider fallbacks used when the
+    // provider reports the hosted model as unavailable (for example NVIDIA
+    // NIM's "DEGRADED function cannot be invoked" outage). Fallbacks are
+    // resolved lazily so healthy turns pay nothing for them.
+    let mut attempt_model = config.model.clone();
+    let mut fallbacks: Option<Vec<Model>> = None;
+    let mut fallback_idx = 0usize;
 
     loop {
-        let event = if let Some(ct) = &cancel {
-            tokio::select! {
-                biased;
-                _ = ct.cancelled() => {
-                    // Cancelled — return partial with Aborted stop reason
-                    let mut msg = partial.unwrap_or_else(|| {
-                        AssistantMessage::zero_usage(
-                            &config.model.api,
-                            &config.model.provider,
-                            &config.model.id,
-                            StopReason::Aborted,
-                        )
-                    });
-                    msg.stop_reason = StopReason::Aborted;
-                    if let Some(last) = context.messages.last_mut() {
-                        *last = AgentMessage::Llm(Message::Assistant(msg.clone()));
-                    }
-                    tx.push(AgentEvent::MessageEnd {
-                        message: AgentMessage::Llm(Message::Assistant(msg.clone())),
-                    });
-                    return msg;
-                }
-                event = pinned.next() => event,
-            }
-        } else {
-            pinned.next().await
+        let stream_result = match &config.stream_fn {
+            Some(stream_fn) => (stream_fn)(
+                attempt_model.clone(),
+                llm_context.clone(),
+                Some(opts.clone()),
+            ),
+            None => ai::stream_simple(&attempt_model, &llm_context, Some(&opts)),
         };
 
-        let Some(event) = event else { break };
+        let event_stream = match stream_result {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[agent] stream error: {}", e);
+                let mut msg = AssistantMessage::zero_usage(
+                    &attempt_model.api,
+                    &attempt_model.provider,
+                    &attempt_model.id,
+                    StopReason::Error,
+                );
+                msg.error_message = Some(e.to_string());
+                tx.push(AgentEvent::MessageStart {
+                    message: AgentMessage::Llm(Message::Assistant(msg.clone())),
+                });
+                tx.push(AgentEvent::MessageEnd {
+                    message: AgentMessage::Llm(Message::Assistant(msg.clone())),
+                });
+                return msg;
+            }
+        };
 
-        match &event {
-            ai::types::AssistantMessageEvent::Start { partial: p } => {
-                partial = Some(p.clone());
-                let msg = AgentMessage::Llm(Message::Assistant(p.clone()));
-                context.messages.push(msg.clone());
-                tx.push(AgentEvent::MessageStart { message: msg });
+        let attempt =
+            drive_assistant_stream(event_stream, &attempt_model, context, tx, cancel.clone()).await;
+        let msg = attempt.message;
+
+        // Provider outage before any content: retry with a fallback model.
+        let next_fallback = if msg.stop_reason == StopReason::Error
+            && !attempt.emitted_content
+            && model_fallback_enabled()
+            && ai::providers::is_provider_unavailable(&msg)
+        {
+            if fallbacks.is_none() {
+                fallbacks = Some(ai::catalog::fallback_models(
+                    &config.model,
+                    MAX_MODEL_FALLBACKS,
+                ));
             }
-            ai::types::AssistantMessageEvent::Done { message, .. } => {
-                // Replace partial in context with final
-                if let Some(last) = context.messages.last_mut() {
-                    *last = AgentMessage::Llm(Message::Assistant(message.clone()));
-                } else {
-                    context
-                        .messages
-                        .push(AgentMessage::Llm(Message::Assistant(message.clone())));
-                }
-                tx.push(AgentEvent::MessageEnd {
-                    message: AgentMessage::Llm(Message::Assistant(message.clone())),
-                });
-                return message.clone();
-            }
-            ai::types::AssistantMessageEvent::Error { error: message, .. } => {
-                if let Some(ref err) = message.error_message {
-                    eprintln!("[agent] provider error: {}", err);
-                }
-                // Replace partial in context with final
-                if let Some(last) = context.messages.last_mut() {
-                    *last = AgentMessage::Llm(Message::Assistant(message.clone()));
-                } else {
-                    context
-                        .messages
-                        .push(AgentMessage::Llm(Message::Assistant(message.clone())));
-                }
-                tx.push(AgentEvent::MessageEnd {
-                    message: AgentMessage::Llm(Message::Assistant(message.clone())),
-                });
-                return message.clone();
-            }
-            _other => {
-                if let Some(partial_msg) = &partial {
-                    let amsg = AgentMessage::Llm(Message::Assistant(partial_msg.clone()));
-                    if let Some(last) = context.messages.last_mut() {
-                        *last = amsg.clone();
-                    }
-                    tx.push(AgentEvent::MessageUpdate {
-                        message: amsg,
-                        assistant_event: Box::new(event.clone()),
-                    });
-                }
+            fallbacks
+                .as_ref()
+                .and_then(|f| f.get(fallback_idx).cloned())
+        } else {
+            None
+        };
+        if let Some(next_model) = next_fallback {
+            fallback_idx += 1;
+            let reason = msg
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "provider unavailable".to_string());
+            eprintln!(
+                "[agent] model {} unavailable ({}); falling back to {}",
+                attempt_model.id, reason, next_model.id
+            );
+            tx.push(AgentEvent::ModelFallback {
+                from: attempt_model.id.clone(),
+                to: next_model.id.clone(),
+                reason,
+            });
+            attempt_model = next_model;
+            continue;
+        }
+
+        // Terminal outcome (success, aborted, or a surfaced error).
+        if msg.stop_reason == StopReason::Error {
+            if let Some(ref err) = msg.error_message {
+                eprintln!("[agent] provider error: {}", err);
             }
         }
+        tx.push(AgentEvent::MessageEnd {
+            message: AgentMessage::Llm(Message::Assistant(msg.clone())),
+        });
+        return msg;
     }
-
-    // Fallback: return whatever partial we had (shouldn't normally happen)
-    partial.unwrap_or_else(|| {
-        AssistantMessage::zero_usage(
-            &config.model.api,
-            &config.model.provider,
-            &config.model.id,
-            StopReason::Error,
-        )
-    })
 }
 
 // ---------------------------------------------------------------------------

@@ -336,6 +336,9 @@ async fn main() -> Result<()> {
                     secs
                 );
             }
+            AgentEvent::ModelFallback { from, to, .. } => {
+                eprintln!("[model] {} unavailable; falling back to {}", from, to);
+            }
             AgentEvent::AgentEnd { .. } => {
                 println!();
             }

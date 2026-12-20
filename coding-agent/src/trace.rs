@@ -271,6 +271,19 @@ fn handle_event(s: &mut TraceInner, event: &AgentEvent, trace_dir: &Path) {
 
         AgentEvent::MessageEnd { .. } => {}
 
+        AgentEvent::ModelFallback { from, to, reason } => {
+            write_trace_event(
+                s,
+                &json!({
+                    "ts": now.to_rfc3339(),
+                    "event": "model_fallback",
+                    "from": from,
+                    "to": to,
+                    "reason": reason,
+                }),
+            );
+        }
+
         AgentEvent::ToolExecutionStart {
             tool_call_id,
             tool_name,

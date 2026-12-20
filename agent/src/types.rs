@@ -201,6 +201,15 @@ pub enum AgentEvent {
         message: AgentMessage,
     },
 
+    /// The requested model was reported unavailable by the provider (for
+    /// example an NVIDIA NIM "DEGRADED function" outage) and the loop is
+    /// retrying the turn with `to` instead.
+    ModelFallback {
+        from: String,
+        to: String,
+        reason: String,
+    },
+
     // Thread lifecycle
     ThreadQueued {
         thread_id: String,

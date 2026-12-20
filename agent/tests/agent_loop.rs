@@ -775,6 +775,104 @@ async fn max_turns_terminates_loop() {
 }
 
 // ---------------------------------------------------------------------------
+// Provider-outage model fallback
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn provider_unavailable_falls_back_to_same_provider_model() {
+    let context = empty_context();
+    let primary =
+        ai::models::find_model("nvidia/nemotron-3-ultra-550b-a55b").expect("catalog model");
+    let primary_id = primary.id.clone();
+    let primary_id_in_closure = primary_id.clone();
+
+    let mut config = base_config();
+    config.model = (*primary).clone();
+    config.stream_fn = Some(stream_fn_once(move |model, _context, _options| {
+        if model.id == primary_id_in_closure {
+            instant_error_stream(
+                &model,
+                "HTTP 400 Bad Request: {\"status\":400,\"detail\":\"Function id '948fe171': DEGRADED function cannot be invoked\"}",
+            )
+        } else {
+            let mut ok = mock_assistant_message("fallback reply");
+            ok.model = model.id.clone();
+            instant_stream(ok)
+        }
+    }));
+
+    let mut stream = agent_loop(vec![user_message("hi")], context, Arc::new(config), None);
+    let mut events = vec![];
+    while let Some(event) = stream.next().await {
+        events.push(event);
+    }
+
+    // A ModelFallback event names the failed model and the same-provider retry.
+    let fallback = events.iter().find_map(|event| match event {
+        AgentEvent::ModelFallback { from, to, .. } => Some((from.as_str(), to.as_str())),
+        _ => None,
+    });
+    assert_eq!(
+        fallback,
+        Some((primary_id.as_str(), "qwen/qwen4-35b-a3b")),
+        "events: {:?}",
+        events.iter().map(event_type).collect::<Vec<_>>()
+    );
+
+    // The turn completes with the fallback model's answer, not an error.
+    let messages = final_messages(&events);
+    let last = messages.last().expect("assistant message");
+    match last {
+        AgentMessage::Llm(Message::Assistant(am)) => {
+            assert_eq!(am.model, "qwen/qwen4-35b-a3b");
+            assert_eq!(am.stop_reason, StopReason::Stop);
+            assert_eq!(am.error_message, None);
+        }
+        other => panic!("expected assistant message, got {:?}", other.role()),
+    }
+    // No primary error message was emitted to the UI.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::MessageEnd { message }
+                if matches!(message, AgentMessage::Llm(Message::Assistant(am)) if am.stop_reason == StopReason::Error))),
+        "primary outage error should not be surfaced when a fallback succeeds"
+    );
+}
+
+#[tokio::test]
+async fn non_outage_error_is_not_falled_back() {
+    let context = empty_context();
+    let mut config = base_config();
+    config.stream_fn = Some(stream_fn_once(|model, _context, _options| {
+        instant_error_stream(
+            &model,
+            "HTTP 400: invalid_request_error: messages: field required",
+        )
+    }));
+
+    let mut stream = agent_loop(vec![user_message("hi")], context, Arc::new(config), None);
+    let mut events = vec![];
+    while let Some(event) = stream.next().await {
+        events.push(event);
+    }
+
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ModelFallback { .. })),
+        "a malformed-request 400 must not trigger model fallback"
+    );
+    let messages = final_messages(&events);
+    match messages.last().expect("assistant message") {
+        AgentMessage::Llm(Message::Assistant(am)) => {
+            assert_eq!(am.stop_reason, StopReason::Error);
+        }
+        other => panic!("expected assistant message, got {:?}", other.role()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -787,6 +885,7 @@ fn event_type(e: &AgentEvent) -> &'static str {
         AgentEvent::MessageStart { .. } => "message_start",
         AgentEvent::MessageUpdate { .. } => "message_update",
         AgentEvent::MessageEnd { .. } => "message_end",
+        AgentEvent::ModelFallback { .. } => "model_fallback",
         AgentEvent::ToolExecutionStart { .. } => "tool_execution_start",
         AgentEvent::ToolExecutionUpdate { .. } => "tool_execution_update",
         AgentEvent::ToolExecutionEnd { .. } => "tool_execution_end",

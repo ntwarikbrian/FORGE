@@ -1352,3 +1352,23 @@ pub fn builtin_models() -> Vec<Model> {
         ),
     ]
 }
+
+/// Candidate fallback models for `model`, in catalog order.
+///
+/// Only same-provider catalog models that support every input type of `model`
+/// are considered, so a text+image model never falls back to a text-only one.
+/// The failed model itself is excluded. Returns an empty list for models that
+/// are not part of the built-in catalog (custom endpoints).
+pub fn fallback_models(model: &Model, limit: usize) -> Vec<Model> {
+    builtin_models()
+        .into_iter()
+        .filter(|m| m.provider == model.provider && m.id != model.id)
+        .filter(|m| {
+            model
+                .input
+                .iter()
+                .all(|input| m.input.iter().any(|i| i == input))
+        })
+        .take(limit)
+        .collect()
+}

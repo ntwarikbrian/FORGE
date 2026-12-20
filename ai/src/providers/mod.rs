@@ -90,6 +90,22 @@ pub fn api_key_env_var(provider: &str) -> &'static str {
     }
 }
 
+/// True when the provider reports the hosted model/function as unavailable.
+///
+/// NVIDIA NIM surfaces an unhealthy model deployment as HTTP 400 with
+/// `Function id '<uuid>': DEGRADED function cannot be invoked`. That is a
+/// provider-side outage, not a malformed request, so callers may retry or fall
+/// back to another model instead of surfacing a bare 400.
+pub fn is_provider_unavailable(message: &crate::types::AssistantMessage) -> bool {
+    let Some(err) = message.error_message.as_deref() else {
+        return false;
+    };
+    let err = err.to_ascii_lowercase();
+    err.contains("degraded function cannot be invoked")
+        || (err.contains("function cannot be invoked")
+            && (err.contains("degraded") || err.contains("inactive")))
+}
+
 /// Register all built-in providers. Call once at startup.
 pub fn register_builtin_providers() {
     register_api_provider(Arc::new(openai_responses::OpenAIResponsesProvider::new()));

@@ -3,7 +3,7 @@
 
 use agent::types::{AgentContext, AgentMessage, StreamAssistantFn};
 use ai::stream::{assistant_message_event_stream, AssistantMessageEventStream};
-use ai::types::{AssistantMessage, ContentBlock, StopReason, Usage};
+use ai::types::{AssistantMessage, AssistantMessageEvent, ContentBlock, StopReason, Usage};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -97,6 +97,32 @@ pub fn instant_stream(msg: AssistantMessage) -> AssistantMessageEventStream {
         tx.push(ai::types::AssistantMessageEvent::Done {
             reason,
             message: msg,
+        });
+    });
+    stream
+}
+
+/// Create a mock stream that immediately resolves with an Error event.
+pub fn instant_error_stream(
+    model: &ai::types::Model,
+    error_message: &str,
+) -> AssistantMessageEventStream {
+    let (mut tx, stream) = assistant_message_event_stream();
+    let msg = AssistantMessage {
+        role: "assistant".into(),
+        content: Vec::new(),
+        api: model.api.clone(),
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        usage: Usage::default(),
+        stop_reason: StopReason::Error,
+        error_message: Some(error_message.to_string()),
+        timestamp: 0,
+    };
+    tokio::spawn(async move {
+        tx.push(AssistantMessageEvent::Error {
+            reason: StopReason::Error,
+            error: msg,
         });
     });
     stream
