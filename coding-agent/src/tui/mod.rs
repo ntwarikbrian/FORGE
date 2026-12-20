@@ -9,11 +9,12 @@ mod model_picker;
 mod msg;
 mod panes;
 mod sidebar;
+mod slash_menu;
 mod status;
 mod theme;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agent::types::{AgentEvent, AgentMessage};
 use agent::Agent;
@@ -41,7 +42,9 @@ pub struct TuiRunConfig {
 
 /// Run the interactive TUI.
 pub async fn run(agent: Arc<Agent>, config: TuiRunConfig) -> Result<()> {
-    let session_file_for_save = config.session_file.clone();
+    let session_slot: Arc<Mutex<Option<Arc<SessionFile>>>> =
+        Arc::new(Mutex::new(config.session_file));
+    let session_slot_for_save = Arc::clone(&session_slot);
     let permission_service = Arc::clone(&config.permission_service);
 
     let model = ForgeModel::new(
@@ -49,7 +52,7 @@ pub async fn run(agent: Arc<Agent>, config: TuiRunConfig) -> Result<()> {
         ForgeConfig {
             model_id: config.model_id,
             context_window: config.context_window,
-            session_file: config.session_file,
+            session_slot,
             session_manager: config.session_manager,
             skills: config.skills,
             permission_service: Arc::clone(&config.permission_service),
@@ -69,9 +72,14 @@ pub async fn run(agent: Arc<Agent>, config: TuiRunConfig) -> Result<()> {
     // Agent event bridge: subscribe to agent events and forward via ProgramHandle
     let handle_for_events = handle.clone();
     let _unsub = agent.subscribe(move |event| {
-        // Side-effect: persist messages to session file
+        // Side-effect: persist messages to the active session file. The slot is
+        // shared with the model so `/new` redirects persistence to the new file.
         if let AgentEvent::MessageEnd { message, .. } = event {
-            if let Some(ref sf) = session_file_for_save {
+            let active = session_slot_for_save
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().cloned());
+            if let Some(ref sf) = active {
                 let _ = sf.append(message);
             }
         }

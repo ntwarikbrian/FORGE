@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agent::types::{AgentEvent, AgentMessage, ThinkingLevel};
 use agent::Agent;
@@ -17,6 +17,7 @@ use super::panes::{
     ThreadModalPane,
 };
 use super::sidebar::SidebarThreadStatus;
+use super::slash_menu::{SlashMenu, SlashMenuAction, SlashMenuItem};
 use super::status::{self, FocusHint};
 use super::theme;
 use crate::permissions::{PermissionService, PromptResult};
@@ -79,7 +80,9 @@ struct PendingPermission {
 pub struct ForgeConfig {
     pub model_id: String,
     pub context_window: u64,
-    pub session_file: Option<Arc<SessionFile>>,
+    /// Active session file, shared with the TUI persistence bridge so that
+    /// `/new` can redirect where subsequent messages are saved.
+    pub session_slot: Arc<Mutex<Option<Arc<SessionFile>>>>,
     pub session_manager: SessionManager,
     pub skills: Vec<Skill>,
     pub permission_service: Arc<PermissionService>,
@@ -128,7 +131,9 @@ pub struct ForgeModel {
 
     // Session
     session_manager: SessionManager,
-    session_file: Option<Arc<SessionFile>>,
+    session_slot: Arc<Mutex<Option<Arc<SessionFile>>>>,
+    /// Whether sessions are persisted (`--no-session` disables creation).
+    session_persist: bool,
 
     // Skills + state
     skills: Vec<Skill>,
@@ -149,6 +154,9 @@ pub struct ForgeModel {
 
     // Model/provider picker popup
     picker: ModelPicker,
+
+    // Slash-command menu navigator (opens when the prompt starts with `/`)
+    slash_menu: SlashMenu,
 }
 
 impl ForgeModel {
@@ -184,6 +192,7 @@ impl ForgeModel {
         if config.needs_setup {
             picker.open(true, Some(&config.model_id));
         }
+        let session_persist = config.session_slot.lock().is_ok_and(|slot| slot.is_some());
 
         Self {
             scene,
@@ -207,7 +216,8 @@ impl ForgeModel {
             permission_service: config.permission_service,
             perm_queue: std::collections::VecDeque::new(),
             session_manager: config.session_manager,
-            session_file: config.session_file,
+            session_slot: config.session_slot,
+            session_persist,
             skills: config.skills,
             is_busy: false,
             ctrl_c_count: 0,
@@ -219,6 +229,7 @@ impl ForgeModel {
             thread_messages: HashMap::new(),
             thread_streaming: HashMap::new(),
             picker,
+            slash_menu: SlashMenu::new(),
         }
     }
 
@@ -269,6 +280,73 @@ impl ForgeModel {
                 self.sync_sidebar();
                 self.refresh_chat_content();
                 self.reset_to_editor()
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Slash-command menu navigator
+    // -----------------------------------------------------------------------
+
+    fn slash_menu_editor_top(&self) -> usize {
+        layout::compute_layout(
+            self.width,
+            self.height,
+            self.is_compact,
+            self.editor_lines(),
+        )
+        .chat_h
+    }
+
+    fn slash_menu_items(&self) -> Vec<SlashMenuItem> {
+        let mut items = vec![
+            SlashMenuItem::new("/model", "Switch model (opens the model picker)", false),
+            SlashMenuItem::new("/new", "Start a new session", false),
+            SlashMenuItem::new(
+                "/connect",
+                "Show the connected provider, model, and API key",
+                false,
+            ),
+            SlashMenuItem::new("/help", "Show commands and keybindings", false),
+            SlashMenuItem::new("/clear", "Clear the conversation output", false),
+            SlashMenuItem::new("/thinking", "Set thinking level: off|low|medium|high", true),
+            SlashMenuItem::new("/compact", "Show token and context usage", false),
+            SlashMenuItem::new("/sessions", "List sessions for this directory", false),
+            SlashMenuItem::new("/resume", "Resume a session (latest or by id)", true),
+            SlashMenuItem::new("/skills", "List available skills", false),
+            SlashMenuItem::new("/yolo", "Toggle auto-approve for all tools", false),
+            SlashMenuItem::new("/debug", "Toggle debug logging", false),
+        ];
+        for skill in &self.skills {
+            items.push(SlashMenuItem::new(
+                format!("/skill:{}", skill.name),
+                skill.description.clone(),
+                false,
+            ));
+        }
+        items
+    }
+
+    fn apply_slash_menu_action(&mut self, action: SlashMenuAction) -> Cmd {
+        match action {
+            SlashMenuAction::Pass | SlashMenuAction::None => None,
+            SlashMenuAction::Close => {
+                self.slash_menu.close();
+                None
+            }
+            SlashMenuAction::Complete(text) => {
+                self.slash_menu.close();
+                if let Some(editor) = self.scene.pane_as_mut::<EditorPane>("editor") {
+                    editor.set_value(&text);
+                }
+                None
+            }
+            SlashMenuAction::Run(command) => {
+                self.slash_menu.close();
+                if let Some(editor) = self.scene.pane_as_mut::<EditorPane>("editor") {
+                    editor.set_value("");
+                }
+                self.submit_prompt(command)
             }
         }
     }
@@ -473,7 +551,11 @@ impl ForgeModel {
             })
             .collect();
         let data = SidebarData {
-            session_id: self.session_file.as_ref().map(|sf| sf.id.clone()),
+            session_id: self
+                .session_slot
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|sf| sf.id.clone())),
             model_id: self.model_id.clone(),
             tokens_in: self.tokens_in,
             tokens_out: self.tokens_out,
@@ -692,6 +774,8 @@ impl ForgeModel {
         }
         cmds.extend([
             "/help".into(),
+            "/new".into(),
+            "/connect".into(),
             "/clear".into(),
             "/model".into(),
             "/thinking".into(),
@@ -720,6 +804,11 @@ impl ForgeModel {
             "/help" => {
                 let commands = [
                     ("/help", "Show this help"),
+                    ("/new", "Start a new session (clears the conversation)"),
+                    (
+                        "/connect",
+                        "Show the connected provider, model, and API key",
+                    ),
                     ("/clear", "Clear output"),
                     ("/model [id]", "Switch model (opens picker without id)"),
                     ("/thinking <level>", "Set thinking: off|low|medium|high"),
@@ -751,6 +840,14 @@ impl ForgeModel {
                     text.push_str(&format!("  {:<24} {}\n", key, desc));
                 }
                 self.push_system_msg(&text);
+                Some(None)
+            }
+            "/new" => {
+                self.start_new_session();
+                Some(None)
+            }
+            "/connect" => {
+                self.show_connection_info();
                 Some(None)
             }
             "/clear" => {
@@ -940,6 +1037,83 @@ impl ForgeModel {
                 Some(None)
             }
         }
+    }
+
+    /// `/new` — start a fresh conversation and (when persistent) a new session file.
+    fn start_new_session(&mut self) {
+        // Reset the in-memory conversation and per-session metrics.
+        self.messages.clear();
+        self.agent.replace_messages(Vec::new());
+        self.streaming = None;
+        self.thread_entries.clear();
+        self.thread_messages.clear();
+        self.thread_streaming.clear();
+        self.active_tools.clear();
+        self.tokens_in = 0;
+        self.tokens_out = 0;
+        self.total_cost = 0.0;
+        if let Some(chat) = self.scene.pane_as_mut::<ChatPane>("chat") {
+            chat.set_selected_msg(0);
+            chat.set_scroll_follow(true);
+        }
+
+        let mut notice = "[new session] Conversation cleared".to_string();
+        if self.session_persist {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            match self.session_manager.create(&cwd) {
+                Ok(sf) => {
+                    let id = sf.id.clone();
+                    let path = sf.path.clone();
+                    *self.session_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Arc::new(sf));
+                    notice = format!(
+                        "[new session {}] Conversation cleared · saving to {}",
+                        id,
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    notice = format!("[warn] could not create new session: {}", e);
+                }
+            }
+        }
+        self.push_system_msg(&notice);
+        self.sync_sidebar();
+    }
+
+    /// `/connect` — show the provider, model, API key status, and session.
+    fn show_connection_info(&mut self) {
+        ai::register_builtin_providers();
+        let model = ai::models::find_model(&self.model_id);
+        let provider = model
+            .as_ref()
+            .map(|m| m.provider.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let api = model.as_ref().map(|m| m.api.clone()).unwrap_or_default();
+        let env_var = ai::providers::api_key_env_var(&provider);
+        let key_status = if crate::config::provider_configured(&provider) {
+            "configured"
+        } else {
+            "not set"
+        };
+        let session_id = self
+            .session_slot
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|sf| sf.id.clone()));
+
+        let mut text = String::from("[connect] Connected service\n");
+        text.push_str(&format!("  Provider : {}\n", provider));
+        text.push_str(&format!("  Model    : {}\n", self.model_id));
+        if !api.is_empty() {
+            text.push_str(&format!("  API      : {}\n", api));
+        }
+        text.push_str(&format!("  API key  : {} ({})\n", key_status, env_var));
+        if let Some(id) = session_id {
+            text.push_str(&format!("  Session  : {}\n", id));
+        }
+        text.push_str("Use /model to switch provider or model.");
+        self.push_system_msg(&text);
     }
 
     // -----------------------------------------------------------------------
@@ -1617,6 +1791,9 @@ impl Model for ForgeModel {
         if let Some(editor) = self.scene.pane_as_mut::<EditorPane>("editor") {
             editor.set_slash_commands(cmds);
         }
+        // Populate the slash-command menu navigator
+        let items = self.slash_menu_items();
+        self.slash_menu.set_items(items);
 
         // Rebuild chat display from resumed session history
         let history = std::mem::take(&mut self.initial_messages);
@@ -1718,6 +1895,45 @@ impl Model for ForgeModel {
             }
         }
 
+        // 2c. Slash-command menu navigator — while open, navigation keys are
+        // intercepted here; typing keys pass through to the editor so they
+        // filter the list, and the menu is re-synced after the scene update.
+        if self.slash_menu.open && self.scene.focused() == Some("editor") {
+            match &msg {
+                Msg::KeyPress(key) => {
+                    let action = self.slash_menu.handle_key(key);
+                    if action != SlashMenuAction::Pass {
+                        return self.apply_slash_menu_action(action);
+                    }
+                }
+                Msg::MouseClick(mouse) => {
+                    let editor_top = self.slash_menu_editor_top();
+                    let action = self.slash_menu.handle_click(
+                        mouse.x,
+                        mouse.y,
+                        self.width,
+                        self.height,
+                        editor_top,
+                    );
+                    match action {
+                        SlashMenuAction::Pass => {
+                            // Click outside the menu dismisses it and falls
+                            // through so the click reaches its target pane.
+                            self.slash_menu.close();
+                        }
+                        other => return self.apply_slash_menu_action(other),
+                    }
+                }
+                Msg::MouseWheel(mouse)
+                    if matches!(mouse.button, MouseButton::WheelUp | MouseButton::WheelDown) =>
+                {
+                    self.slash_menu.handle_wheel(mouse.button);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
         // 3. Global keys — intercepted before Scene
         if let Msg::KeyPress(key) = &msg {
             // Reset ctrl-c counter on any non-ctrl-c key
@@ -1792,6 +2008,24 @@ impl Model for ForgeModel {
             self.recompute_layout();
         }
 
+        // 5c. Keep the slash menu synced with the editor: it opens only when
+        // the prompt begins with `/` (no whitespace yet), never mid-prompt.
+        if self.scene.focused() == Some("editor") {
+            let editor_state = self
+                .scene
+                .pane_as::<EditorPane>("editor")
+                .map(|e| (e.value(), e.is_busy()));
+            if let Some((value, busy)) = editor_state {
+                if busy {
+                    self.slash_menu.close();
+                } else {
+                    self.slash_menu.sync(&value);
+                }
+            }
+        } else {
+            self.slash_menu.close();
+        }
+
         // 6. Process pane actions
         let action_cmd = self.process_pane_actions();
 
@@ -1834,6 +2068,8 @@ impl ForgeModel {
 
         let focus_hint = if self.picker.open {
             FocusHint::Picker
+        } else if self.slash_menu.open && self.scene.focused() == Some("editor") {
+            FocusHint::Slash
         } else if !self.perm_queue.is_empty() {
             FocusHint::Permission
         } else {
@@ -1851,6 +2087,11 @@ impl ForgeModel {
         let bottom_h = h.saturating_sub(chat_h);
         view.regions
             .push((Rect::new(0, chat_h, w, bottom_h), bottom));
+
+        // Slash-command menu painted directly above the editor input area.
+        if let Some(popup) = self.slash_menu.render(self.width, self.height, lo.chat_h) {
+            view.regions.push(popup);
+        }
 
         // Model/provider setup popup painted above everything else.
         if let Some(popup) = self.picker.render(self.width, self.height) {
@@ -1931,7 +2172,7 @@ mod tests {
             ForgeConfig {
                 model_id: placeholder.id.clone(),
                 context_window: placeholder.context_window,
-                session_file: None,
+                session_slot: Arc::new(Mutex::new(None)),
                 session_manager: SessionManager::new(env.home().join("sessions")),
                 skills: Vec::new(),
                 permission_service: Arc::new(PermissionService::new(&HashMap::new(), true)),
@@ -2003,5 +2244,310 @@ mod tests {
             "hi",
             "editor should accept chat input immediately after setup"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Slash-command menu navigator
+    // -----------------------------------------------------------------------
+
+    fn type_str(model: &mut ForgeModel, text: &str) {
+        for ch in text.chars() {
+            let _ = model.update(Msg::KeyPress(key(KeyCode::Char(ch))));
+        }
+    }
+
+    fn tap_key(model: &mut ForgeModel, code: KeyCode) {
+        let _ = model.update(Msg::KeyPress(key(code)));
+    }
+
+    fn editor_value(model: &ForgeModel) -> String {
+        model
+            .scene
+            .pane_as::<EditorPane>("editor")
+            .expect("editor pane")
+            .value()
+    }
+
+    fn last_system_text(model: &ForgeModel) -> String {
+        match model.messages.last().expect("a message") {
+            ChatMessage::ToolCall(tc) => tc.header.clone(),
+            _ => panic!("expected a system message"),
+        }
+    }
+
+    fn test_model(env: &EnvGuard, persist: bool) -> (ForgeModel, Arc<Agent>) {
+        ai::register_builtin_providers();
+        let placeholder = ai::models::find_model("qwen/qwen4-35b-a3b").expect("catalog model");
+        let agent = mock_agent((*placeholder).clone());
+        let session_manager = SessionManager::new(env.home().join("sessions"));
+        let slot = if persist {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let sf = session_manager.create(&cwd).expect("session create");
+            Arc::new(Mutex::new(Some(Arc::new(sf))))
+        } else {
+            Arc::new(Mutex::new(None))
+        };
+        let model_id = placeholder.id.clone();
+        let context_window = placeholder.context_window;
+        let mut model = ForgeModel::new(
+            Arc::clone(&agent),
+            ForgeConfig {
+                model_id,
+                context_window,
+                session_slot: slot,
+                session_manager,
+                skills: Vec::new(),
+                permission_service: Arc::new(PermissionService::new(&HashMap::new(), true)),
+                initial_messages: Vec::new(),
+                needs_setup: false,
+            },
+        );
+        let _ = model.init();
+        (model, agent)
+    }
+
+    #[test]
+    fn slash_menu_opens_only_when_prompt_starts_with_slash() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = EnvGuard::new();
+        let (mut model, _agent) = test_model(&env, false);
+
+        // `/` in the middle of a prompt must never open the menu.
+        type_str(&mut model, "hi /");
+        assert_eq!(editor_value(&model), "hi /");
+        assert!(
+            !model.slash_menu.open,
+            "mid-prompt slash must not open menu"
+        );
+
+        // Clear the editor, then type `/` as the first character.
+        for _ in 0..4 {
+            tap_key(&mut model, KeyCode::Backspace);
+        }
+        assert_eq!(editor_value(&model), "");
+        type_str(&mut model, "/");
+        assert_eq!(editor_value(&model), "/");
+        assert!(model.slash_menu.open, "leading slash must open the menu");
+        let listed: Vec<&str> = model
+            .slash_menu
+            .filtered_items()
+            .map(|i| i.command.as_str())
+            .collect();
+        assert_eq!(&listed[..3], &["/model", "/new", "/connect"]);
+        assert!(listed.contains(&"/thinking"));
+        assert!(listed.contains(&"/help"));
+
+        // Status bar shows the navigator hints while the menu is open.
+        let view = model.view();
+        assert!(
+            view.regions
+                .iter()
+                .any(|(_, text)| text.contains("↑/↓ navigate | enter run")),
+            "status bar should show slash-menu hints"
+        );
+
+        // Typing filters the list; the menu stays open until a space.
+        type_str(&mut model, "co");
+        assert_eq!(editor_value(&model), "/co");
+        let filtered: Vec<&str> = model
+            .slash_menu
+            .filtered_items()
+            .map(|i| i.command.as_str())
+            .collect();
+        assert_eq!(filtered, vec!["/connect", "/compact"]);
+        assert!(model.slash_menu.open);
+
+        // Esc dismisses the menu but keeps the typed text in the editor.
+        tap_key(&mut model, KeyCode::Escape);
+        assert!(!model.slash_menu.open);
+        assert_eq!(editor_value(&model), "/co");
+        let view = model.view();
+        assert!(
+            !view
+                .regions
+                .iter()
+                .any(|(_, text)| text.contains("↑/↓ navigate | enter run")),
+            "navigator hints should clear once the menu closes"
+        );
+
+        // Clearing the leading slash while the menu is open closes it too.
+        tap_key(&mut model, KeyCode::Backspace);
+        tap_key(&mut model, KeyCode::Backspace);
+        tap_key(&mut model, KeyCode::Backspace);
+        assert_eq!(editor_value(&model), "");
+        assert!(!model.slash_menu.open);
+
+        // A newline in the prompt never opens the menu even if a line starts with `/`.
+        type_str(&mut model, "hi");
+        let shift_enter = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: Modifiers::SHIFT,
+            is_repeat: false,
+        };
+        let _ = model.update(Msg::KeyPress(shift_enter));
+        type_str(&mut model, "/");
+        assert_eq!(editor_value(&model), "hi\n/");
+        assert!(!model.slash_menu.open);
+    }
+
+    #[test]
+    fn slash_menu_enter_runs_connect_and_new_session() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = EnvGuard::new();
+        std::env::set_var("NVIDIA_API_KEY", "nvapi-slash-menu-test");
+        let (mut model, agent) = test_model(&env, true);
+        let old_session_id = model
+            .session_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+
+        // `/connect` lists the connected provider, model, key status and session.
+        type_str(&mut model, "/connect");
+        assert!(model.slash_menu.open);
+        assert_eq!(
+            model.slash_menu.selected_item().map(|i| i.command.as_str()),
+            Some("/connect")
+        );
+        tap_key(&mut model, KeyCode::Enter);
+        let text = last_system_text(&model);
+        assert!(text.contains("[connect]"), "{text}");
+        assert!(text.contains("Provider : nvidia"), "{text}");
+        assert!(text.contains("Model    : qwen/qwen4-35b-a3b"), "{text}");
+        assert!(
+            text.contains("API key  : configured (NVIDIA_API_KEY)"),
+            "{text}"
+        );
+        assert!(text.contains(&old_session_id), "{text}");
+        assert_eq!(editor_value(&model), "");
+        assert!(!model.slash_menu.open);
+
+        // `/new` clears the conversation, resets the agent, and starts a new file.
+        assert!(!model.messages.is_empty());
+        type_str(&mut model, "/new");
+        assert_eq!(
+            model.slash_menu.selected_item().map(|i| i.command.as_str()),
+            Some("/new")
+        );
+        tap_key(&mut model, KeyCode::Enter);
+        assert_eq!(model.messages.len(), 1);
+        let notice = last_system_text(&model);
+        assert!(notice.contains("[new session "), "{notice}");
+        assert!(notice.contains("Conversation cleared"), "{notice}");
+        assert!(agent.with_state(|s| s.messages.is_empty()));
+        let new_session_id = model
+            .session_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        assert_ne!(new_session_id, old_session_id);
+        assert!(env
+            .home()
+            .join("sessions")
+            .join(format!("{}.jsonl", new_session_id))
+            .exists());
+        assert_eq!(editor_value(&model), "");
+        assert!(!model.slash_menu.open);
+    }
+
+    #[test]
+    fn slash_menu_click_runs_row_and_outside_click_dismisses() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = EnvGuard::new();
+        let (mut model, _agent) = test_model(&env, false);
+
+        type_str(&mut model, "/");
+        assert!(model.slash_menu.open);
+        let editor_top = model.slash_menu_editor_top();
+        let (mx, my, mw, mh) = model
+            .slash_menu
+            .modal_dims(model.width, model.height, editor_top);
+        assert!(mx + mw <= model.width as u16);
+        assert!(my + mh <= editor_top as u16);
+
+        // Click outside the menu: dismisses it and falls through to the scene.
+        let _ = model.update(Msg::MouseClick(MouseEvent {
+            x: 0,
+            y: 0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::empty(),
+        }));
+        assert!(!model.slash_menu.open);
+        assert_eq!(editor_value(&model), "/");
+
+        // Refocus the editor and reopen the menu.
+        model.scene.set_focus("editor");
+        tap_key(&mut model, KeyCode::Backspace);
+        type_str(&mut model, "/");
+        assert!(model.slash_menu.open);
+        let _ = model.update(Msg::MouseClick(MouseEvent {
+            x: mx + 4,
+            y: my + 3,
+            button: MouseButton::Left,
+            modifiers: Modifiers::empty(),
+        }));
+        assert!(!model.slash_menu.open);
+        assert_eq!(editor_value(&model), "");
+        assert_eq!(
+            last_system_text(&model),
+            "[new session] Conversation cleared"
+        );
+    }
+
+    #[test]
+    fn slash_menu_completes_argument_commands_into_editor() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = EnvGuard::new();
+        let (mut model, _agent) = test_model(&env, false);
+
+        // `/th` narrows to `/thinking`; Enter completes it with a trailing space.
+        type_str(&mut model, "/th");
+        assert!(model.slash_menu.open);
+        assert_eq!(
+            model.slash_menu.selected_item().map(|i| i.command.as_str()),
+            Some("/thinking")
+        );
+        tap_key(&mut model, KeyCode::Enter);
+        assert!(!model.slash_menu.open, "space ends filtering");
+        assert_eq!(editor_value(&model), "/thinking ");
+
+        // Typing the argument keeps the menu closed; Enter runs the command.
+        type_str(&mut model, "high");
+        assert_eq!(editor_value(&model), "/thinking high");
+        assert!(!model.slash_menu.open);
+        tap_key(&mut model, KeyCode::Enter);
+        assert_eq!(editor_value(&model), "");
+        assert!(matches!(model.thinking_level, ThinkingLevel::High));
+        assert!(last_system_text(&model).contains("[thinking: high]"));
+
+        // Tab also completes the highlighted command with `takes_args`.
+        type_str(&mut model, "/re");
+        assert_eq!(
+            model.slash_menu.selected_item().map(|i| i.command.as_str()),
+            Some("/resume")
+        );
+        tap_key(&mut model, KeyCode::Tab);
+        assert!(!model.slash_menu.open);
+        assert_eq!(editor_value(&model), "/resume ");
+
+        // Arrow navigation + Run on an immediate command (`/help`).
+        for _ in 0..30 {
+            tap_key(&mut model, KeyCode::Backspace);
+        }
+        type_str(&mut model, "/he");
+        assert_eq!(
+            model.slash_menu.selected_item().map(|i| i.command.as_str()),
+            Some("/help")
+        );
+        tap_key(&mut model, KeyCode::Enter);
+        assert!(last_system_text(&model).contains("Commands:"));
+        assert!(!model.slash_menu.open);
+        assert_eq!(editor_value(&model), "");
     }
 }

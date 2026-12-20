@@ -193,13 +193,26 @@ Options:
 
 ## TUI reference
 
+**Slash-command menu**
+
+Type `/` as the **first character** of the prompt to open a navigable command
+menu right above the editor (a `/` typed mid-prompt never triggers it). Keep
+typing to filter, move with `↑`/`↓` (or the mouse wheel), and press `Enter` to
+run the highlighted command — commands that take arguments (for example
+`/thinking`) are completed into the editor instead. `Tab` completes the
+highlighted command, `Esc` dismisses the menu while keeping the typed text,
+and rows are mouse-clickable. Typing a space (command arguments) or clearing
+the leading `/` closes the menu.
+
 **Slash commands**
 
 | Command            | Action                                      |
 |--------------------|---------------------------------------------|
+| `/model [id]`      | Switch model (opens the picker without id)  |
+| `/new`             | Start a new session (clears the conversation)|
+| `/connect`         | Show the connected provider, model, API key, and session |
 | `/help`            | Show help                                   |
 | `/clear`           | Clear output                                |
-| `/model [id]`      | Switch model (opens the picker without id)  |
 | `/thinking <lvl>`  | Set thinking: off\|low\|medium\|high        |
 | `/skills`          | List available skills                       |
 | `/compact`         | Show token/context stats                    |
