@@ -1702,12 +1702,9 @@ impl Model for ForgeModel {
                     return None;
                 }
                 Msg::MouseClick(mouse) => {
-                    let action = self.picker.handle_click(
-                        mouse.x,
-                        mouse.y,
-                        self.width,
-                        self.height,
-                    );
+                    let action =
+                        self.picker
+                            .handle_click(mouse.x, mouse.y, self.width, self.height);
                     return self.apply_picker_action(action);
                 }
                 Msg::MouseWheel(mouse) => {
@@ -1984,10 +1981,7 @@ mod tests {
         assert!(!model.picker.open);
         assert_eq!(model.model_id, placeholder.id);
         assert_eq!(agent.with_state(|s| s.model.id.clone()), placeholder.id);
-        assert_eq!(
-            std::env::var("NVIDIA_API_KEY").unwrap(),
-            "nvapi-flow-test"
-        );
+        assert_eq!(std::env::var("NVIDIA_API_KEY").unwrap(), "nvapi-flow-test");
         assert_eq!(model.scene.focused(), Some("editor"));
         assert!(crate::config::config_file_sets_model(
             &env.home().join(".forge").join("config.toml")

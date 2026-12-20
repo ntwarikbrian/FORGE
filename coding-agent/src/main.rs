@@ -130,9 +130,8 @@ async fn main() -> Result<()> {
     // popup when no model/API key is configured. Piped/non-TTY invocations
     // (scripts, tests) still get the plain setup guide and a non-zero exit.
     let interactive_tui = prompt_arg.is_none();
-    let interactive_tty = interactive_tui
-        && io::stdin().is_terminal()
-        && io::stdout().is_terminal();
+    let interactive_tty =
+        interactive_tui && io::stdin().is_terminal() && io::stdout().is_terminal();
     if interactive_tui
         && !interactive_tty
         && !coding_agent::config::has_configured_model(cli.model.as_deref())

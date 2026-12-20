@@ -104,7 +104,10 @@ pub fn load_saved_api_keys() {
         if key.is_empty() || value.is_empty() {
             continue;
         }
-        if std::env::var(key).map(|v| v.trim().is_empty()).unwrap_or(true) {
+        if std::env::var(key)
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+        {
             std::env::set_var(key, value);
         }
     }
@@ -161,8 +164,8 @@ pub fn save_default_model(model_id: &str) -> std::io::Result<()> {
         "model".to_string(),
         toml::Value::String(model_id.trim().to_string()),
     );
-    let rendered = toml::to_string_pretty(&toml::Value::Table(table))
-        .map_err(std::io::Error::other)?;
+    let rendered =
+        toml::to_string_pretty(&toml::Value::Table(table)).map_err(std::io::Error::other)?;
     std::fs::write(&path, rendered)
 }
 

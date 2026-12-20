@@ -128,10 +128,7 @@ impl ModelPicker {
 
         // Provider order: the guided providers first (NVIDIA, OpenAI, ...),
         // then any extra providers present in the model registry.
-        let mut providers: Vec<String> = PROVIDER_GUIDES
-            .iter()
-            .map(|g| g.id.to_string())
-            .collect();
+        let mut providers: Vec<String> = PROVIDER_GUIDES.iter().map(|g| g.id.to_string()).collect();
         let mut extra = ai::models::get_providers();
         extra.sort();
         for provider in extra {
@@ -221,10 +218,7 @@ impl ModelPicker {
 
     fn visible_rows(&self, height: usize) -> usize {
         let len = self.list_len().max(1);
-        height
-            .saturating_sub(9)
-            .clamp(3, MAX_VISIBLE_ROWS)
-            .min(len)
+        height.saturating_sub(9).clamp(3, MAX_VISIBLE_ROWS).min(len)
     }
 
     fn visible_range(&self, height: usize) -> (usize, usize) {
@@ -267,11 +261,7 @@ impl ModelPicker {
         let offset = self
             .preferred_model
             .as_deref()
-            .and_then(|id| {
-                self.rows[start..end]
-                    .iter()
-                    .position(|r| r.model_id == id)
-            })
+            .and_then(|id| self.rows[start..end].iter().position(|r| r.model_id == id))
             .unwrap_or(0);
         self.provider_filter = Some(provider.to_string());
         self.selected = offset;
@@ -359,8 +349,7 @@ impl ModelPicker {
                     KeyCode::Escape => match self.stage {
                         PickerStage::Providers => {
                             if self.required {
-                                self.notice =
-                                    Some("Select a provider to configure".to_string());
+                                self.notice = Some("Select a provider to configure".to_string());
                             } else {
                                 self.close();
                                 return PickerAction::Close;
@@ -674,7 +663,11 @@ impl ModelPicker {
             let global = ps + list_idx;
             if list_idx < end && global < pe {
                 if let Some(row) = self.rows.get(global) {
-                    let cursor = if list_idx == self.selected { '▸' } else { ' ' };
+                    let cursor = if list_idx == self.selected {
+                        '▸'
+                    } else {
+                        ' '
+                    };
                     let status = if row.configured { '✓' } else { '○' };
                     let provider_col = format!("{:<10}", row.provider);
                     let raw = format!("{} {} {} {}", cursor, status, provider_col, row.model_id);
@@ -706,17 +699,16 @@ impl ModelPicker {
     fn render_api_key(&self, inner_w: usize) -> String {
         let provider = self.key_provider.as_deref().unwrap_or("provider");
         let mut lines: Vec<String> = Vec::new();
-        lines.push(
-            Style::new()
-                .bold(true)
-                .render(&[&fit_plain(
-                    &format!("API key required · {}", provider),
-                    inner_w,
-                )]),
-        );
+        lines.push(Style::new().bold(true).render(&[&fit_plain(
+            &format!("API key required · {}", provider),
+            inner_w,
+        )]));
         lines.push(" ".repeat(inner_w));
         lines.push(theme::base_style().render(&[&fit_plain(
-            &format!("Enter {} for {}. Saved to ~/.forge/.env.", self.key_env, provider),
+            &format!(
+                "Enter {} for {}. Saved to ~/.forge/.env.",
+                self.key_env, provider
+            ),
             inner_w,
         )]));
         let model_label = self
@@ -724,10 +716,10 @@ impl ModelPicker {
             .and_then(|idx| self.rows.get(idx))
             .map(|r| r.model_id.as_str())
             .unwrap_or("");
-        lines.push(theme::half_muted_style().render(&[&fit_plain(
-            &format!("Model: {}", model_label),
-            inner_w,
-        )]));
+        lines.push(
+            theme::half_muted_style()
+                .render(&[&fit_plain(&format!("Model: {}", model_label), inner_w)]),
+        );
         lines.push(" ".repeat(inner_w));
 
         let max_masked = inner_w.saturating_sub(3);
@@ -755,10 +747,10 @@ impl ModelPicker {
         };
         lines.push(message);
         lines.push(" ".repeat(inner_w));
-        lines.push(theme::half_muted_style().render(&[&fit_plain(
-            "Enter save & continue · Esc back",
-            inner_w,
-        )]));
+        lines.push(
+            theme::half_muted_style()
+                .render(&[&fit_plain("Enter save & continue · Esc back", inner_w)]),
+        );
         lines.join("\n")
     }
 }
@@ -818,7 +810,10 @@ mod tests {
         );
         let plain = strip_ansi(&content);
         for provider in ["nvidia", "openai", "anthropic", "openrouter"] {
-            assert!(plain.contains(provider), "provider {provider} not visible:\n{plain}");
+            assert!(
+                plain.contains(provider),
+                "provider {provider} not visible:\n{plain}"
+            );
         }
 
         // Selecting an unconfigured provider switches to the API key stage,
@@ -852,10 +847,7 @@ mod tests {
         assert!(matches!(action, PickerAction::None));
         assert_eq!(picker.stage, PickerStage::ApiKey);
         assert_eq!(picker.key_provider.as_deref(), Some(expected.as_str()));
-        assert_eq!(
-            picker.key_env,
-            ai::providers::api_key_env_var(&expected)
-        );
+        assert_eq!(picker.key_env, ai::providers::api_key_env_var(&expected));
         assert_eq!(
             picker
                 .pending_model
