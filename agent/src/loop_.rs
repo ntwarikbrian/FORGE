@@ -392,7 +392,6 @@ async fn stream_assistant_response(
     let llm_messages = match (config.convert_to_llm)(messages).await {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("[agent] convert_to_llm error: {}", e);
             let mut msg = AssistantMessage::zero_usage(
                 &config.model.api,
                 &config.model.provider,
@@ -456,7 +455,6 @@ async fn stream_assistant_response(
         let event_stream = match stream_result {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("[agent] stream error: {}", e);
                 let mut msg = AssistantMessage::zero_usage(
                     &attempt_model.api,
                     &attempt_model.provider,
@@ -502,10 +500,8 @@ async fn stream_assistant_response(
                 .error_message
                 .clone()
                 .unwrap_or_else(|| "provider unavailable".to_string());
-            eprintln!(
-                "[agent] model {} unavailable ({}); falling back to {}",
-                attempt_model.id, reason, next_model.id
-            );
+            // Surfaced via the ModelFallback event (TUI / CLI / trace) instead
+            // of stderr, which would corrupt the alternate-screen TUI.
             tx.push(AgentEvent::ModelFallback {
                 from: attempt_model.id.clone(),
                 to: next_model.id.clone(),
@@ -515,12 +511,9 @@ async fn stream_assistant_response(
             continue;
         }
 
-        // Terminal outcome (success, aborted, or a surfaced error).
-        if msg.stop_reason == StopReason::Error {
-            if let Some(ref err) = msg.error_message {
-                eprintln!("[agent] provider error: {}", err);
-            }
-        }
+        // Terminal outcome (success, aborted, or a surfaced error). The error
+        // text rides on the assistant message / TurnEnd event so each front
+        // end can present it without writing to stderr directly.
         tx.push(AgentEvent::MessageEnd {
             message: AgentMessage::Llm(Message::Assistant(msg.clone())),
         });

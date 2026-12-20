@@ -144,11 +144,13 @@ as a client error — NVIDIA NIM, for example, answers
 cannot be invoked"` while that deployment is degraded. FORGE recognises these
 provider-outage errors and, before any output has been streamed, retries the
 turn with the next healthy model from the same provider (catalog order, up to
-three). The TUI shows a `[model] ... is unavailable — answered with ...`
-system message, the CLI prints a notice to stderr, and the event is recorded in
-traces as `model_fallback`. Genuine malformed-request 400s are never treated as
-outages. Set `FORGE_DISABLE_MODEL_FALLBACK=1` to require the exact configured
-model and surface the provider error instead.
+three). The TUI handles this silently and labels the reply with the model that
+actually answered; the one-shot CLI prints a single concise
+`[model] ... unavailable; falling back to ...` notice, and traces record a
+`model_fallback` event. Genuine malformed-request 400s are never treated as
+outages — they surface as a short `[error]` line (TUI) or on stderr (CLI).
+Set `FORGE_DISABLE_MODEL_FALLBACK=1` to require the exact configured model and
+surface the provider error instead.
 
 ## Tools
 

@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use agent::stats::AgentStats;
-use agent::types::AgentEvent;
-use ai::types::AssistantMessageEvent;
+use agent::types::{AgentEvent, AgentMessage};
+use ai::types::{AssistantMessageEvent, Message, StopReason};
 use anyhow::Result;
 use clap::Parser;
 
@@ -338,6 +338,16 @@ async fn main() -> Result<()> {
             }
             AgentEvent::ModelFallback { from, to, .. } => {
                 eprintln!("[model] {} unavailable; falling back to {}", from, to);
+            }
+            AgentEvent::TurnEnd {
+                message: AgentMessage::Llm(Message::Assistant(am)),
+                ..
+            } => {
+                if am.stop_reason == StopReason::Error {
+                    if let Some(err) = &am.error_message {
+                        eprintln!("[agent] {}", err);
+                    }
+                }
             }
             AgentEvent::AgentEnd { .. } => {
                 println!();

@@ -73,6 +73,26 @@ struct PendingPermission {
     resp_tx: std::sync::mpsc::Sender<PromptResult>,
 }
 
+/// Reduce a provider error to a single short line for the chat view. Raw
+/// provider bodies (HTTP status + JSON) are noisy; keep the first meaningful
+/// sentence and drop the rest.
+fn concise_error(msg: &str) -> String {
+    let first_line = msg.lines().next().unwrap_or(msg).trim();
+    let first_line = if first_line.is_empty() {
+        msg.trim()
+    } else {
+        first_line
+    };
+    // Prefer a human sentence over a raw JSON/HTTP dump when one is present.
+    let lowered = first_line.to_ascii_lowercase();
+    if lowered.contains("degraded function cannot be invoked")
+        || lowered.contains("function cannot be invoked")
+    {
+        return "provider model unavailable".to_string();
+    }
+    first_line.chars().take(120).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -1190,14 +1210,16 @@ impl ForgeModel {
                 assistant_event, ..
             } => {
                 match assistant_event.as_ref() {
-                    AssistantMessageEvent::TextDelta { delta, .. } => {
+                    AssistantMessageEvent::TextDelta { delta, partial, .. } => {
                         if self.streaming.is_none() {
                             self.messages.push(ChatMessage::Assistant(AssistantMessage {
                                 thinking: None,
                                 thinking_expanded: false,
                                 content: String::new(),
                                 rendered_content: None,
-                                model_name: self.model_id.clone(),
+                                // Attribute to the model actually answering,
+                                // which may differ after a provider fallback.
+                                model_name: partial.model.clone(),
                                 is_streaming: true,
                             }));
                             self.streaming = Some(StreamingState {
@@ -1216,14 +1238,14 @@ impl ForgeModel {
                         }
                         self.refresh_chat_content();
                     }
-                    AssistantMessageEvent::ThinkingDelta { delta, .. } => {
+                    AssistantMessageEvent::ThinkingDelta { delta, partial, .. } => {
                         if self.streaming.is_none() {
                             self.messages.push(ChatMessage::Assistant(AssistantMessage {
                                 thinking: Some(String::new()),
                                 thinking_expanded: false,
                                 content: String::new(),
                                 rendered_content: None,
-                                model_name: self.model_id.clone(),
+                                model_name: partial.model.clone(),
                                 is_streaming: true,
                             }));
                             self.streaming = Some(StreamingState {
@@ -1354,12 +1376,29 @@ impl ForgeModel {
             }
 
             AgentEvent::TurnEnd { message, .. } => {
+                let mut error_text: Option<String> = None;
                 if let AgentMessage::Llm(ai::types::Message::Assistant(am)) = message {
                     self.tokens_in += am.usage.input;
                     self.tokens_out += am.usage.output;
                     self.total_cost += am.usage.cost.total;
-                }
-                if let Some(stream) = self.streaming.take() {
+                    if am.stop_reason == ai::types::StopReason::Error {
+                        error_text = Some(concise_error(
+                            am.error_message.as_deref().unwrap_or("request failed"),
+                        ));
+                    }
+                    if let Some(stream) = self.streaming.take() {
+                        if let Some(ChatMessage::Assistant(a)) =
+                            self.messages.get_mut(stream.assistant_msg_idx)
+                        {
+                            a.is_streaming = false;
+                            // Attribute the reply to the model that actually
+                            // answered (may differ after a fallback).
+                            a.model_name = am.model.clone();
+                            a.rendered_content = Some(ruse::glamour::render_dark(&a.content));
+                        }
+                        self.refresh_chat_content();
+                    }
+                } else if let Some(stream) = self.streaming.take() {
                     if let Some(ChatMessage::Assistant(a)) =
                         self.messages.get_mut(stream.assistant_msg_idx)
                     {
@@ -1367,6 +1406,9 @@ impl ForgeModel {
                         a.rendered_content = Some(ruse::glamour::render_dark(&a.content));
                     }
                     self.refresh_chat_content();
+                }
+                if let Some(err) = error_text {
+                    self.push_system_msg(&format!("[error] {}", err));
                 }
                 self.sync_sidebar();
                 None
@@ -1493,16 +1535,10 @@ impl ForgeModel {
                 None
             }
 
-            AgentEvent::ModelFallback { from, to, reason } => {
-                let reason = reason.chars().take(140).collect::<String>();
-                self.push_system_msg(&format!(
-                    "[model] {} is unavailable ({}) — answered with {} for this response. Use /model to switch.",
-                    from, reason, to
-                ));
-                self.refresh_chat_content();
-                None
-            }
-
+            // ModelFallback is intentionally silent in the TUI: the reply is
+            // attributed to the model that actually answered (see TurnEnd), so
+            // a provider outage does not need a scary error banner. The CLI
+            // and traces still record the fallback.
             _ => None,
         }
     }
